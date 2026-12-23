@@ -1,0 +1,1181 @@
+//===- regex_engine.vx - Pure-Vx Thompson NFA, Lazy DFA, and PikeVM -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Zero-unsafe compiled regex engine:
+//   - Fast literal / anchored-literal / word-bounded-literal / Teddy direct paths
+//   - Byte equivalence class partitioning (shrinks DFA tables 10-30x to fit in L1/L2)
+//   - Per-worker lock-free Lazy DFA handling ^, $, \A, \z, \b, \B in guaranteed O(n)
+//   - Leftmost-first PikeVM for exact `(start, end)` spans (`-o`, `--column`, `--color`)
+
+import core::hash;
+import core::hash::traits;
+import core::option;
+import core::result;
+import core::slice;
+import std::hash_map;
+import std::string;
+import std::vec;
+import vx_grep::bytes;
+import vx_grep::prefilter;
+import vx_grep::regex_ast;
+
+const NFA_MATCH : i32 = 0;
+const NFA_BYTE : i32 = 1;       // match `byte_val` -> `out1`
+const NFA_CLASS : i32 = 2;      // match `class_idx` -> `out1`
+const NFA_ANY : i32 = 3;        // match any byte (used for unanchored prefix) -> `out1`
+const NFA_SPLIT : i32 = 4;      // epsilon split: try `out1` then `out2`
+const NFA_JMP : i32 = 5;        // epsilon jump -> `out1`
+const NFA_ANCHOR : i32 = 6;     // `anchor_kind` -> `out1`
+
+struct NfaState {
+  kind : i32,
+  byte_val : u8,
+  class_idx : i32,
+  anchor_kind : i32,
+  out1 : i32,
+  out2 : i32,
+}
+
+impl Copy for NfaState {}
+
+struct MatchSpan {
+  start : i32,
+  end : i32,
+}
+
+impl Copy for MatchSpan {}
+
+/// Immutable compiled regex program shared across all worker threads via `&CompiledRegex`.
+struct CompiledRegex {
+  // Compiled SIMD prefilter (exact, prefix, inner, or start-class).
+  prefilter : Prefilter,
+  // True when the entire regex is a literal / literal-alternation fast path.
+  fast_lit : bool,
+  fast_start_anchor : bool,
+  fast_end_anchor : bool,
+  fast_word_bound : bool,
+  // NFA states.
+  states : Vec<NfaState>,
+  // Packed 256-byte bitmaps copied from HIR.
+  classes : Vec<u8>,
+  anchored_start : i32,
+  unanchored_start : i32,
+  has_word_bound : bool,
+  has_start_anchor : bool,
+  has_end_anchor : bool,
+  // Byte equivalence classes: `byte_to_class[b]` in `0..num_classes`.
+  byte_to_class : Vec<u8>,
+  // One representative byte for each equivalence class.
+  class_rep : Vec<u8>,
+  // 1 if representative byte of class is ASCII word char `[A-Za-z0-9_]`, else 0.
+  class_is_word : Vec<u8>,
+  num_classes : i32,
+  // True when the pattern can match an empty string on an empty line.
+  matches_empty_line : bool,
+  // True when the pattern is purely anchored at line start (`^...`).
+  is_line_start_anchored : bool,
+}
+
+struct NfaBuilder {
+  states : Vec<NfaState>,
+}
+
+impl NfaBuilder {
+  fn new() -> NfaBuilder {
+    return NfaBuilder {
+      states : Vec<NfaState>::new()
+    };
+  }
+
+  fn push(self : &mut NfaBuilder, s : NfaState) -> i32 {
+    let id = self.states.len();
+    self.states.push(s);
+    return id;
+  }
+
+  /// Compile HIR node `id` into NFA fragment `(entry, exit_jmp_target)` where `exit` is `next`.
+  fn compile(self : &mut NfaBuilder, hir : &Hir, id : i32, next : i32) -> i32 {
+    let n = hir.nodes.get(id);
+    if n.kind == HIR_EMPTY {
+      return next;
+    }
+    if n.kind == HIR_BYTE {
+      return self.push(NfaState {
+        kind : NFA_BYTE,
+        byte_val : n.byte_val,
+        class_idx : -1,
+        anchor_kind : 0,
+        out1 : next,
+        out2 : -1,
+      });
+    }
+    if n.kind == HIR_CLASS {
+      return self.push(NfaState {
+        kind : NFA_CLASS,
+        byte_val : 0u8,
+        class_idx : n.class_idx,
+        anchor_kind : 0,
+        out1 : next,
+        out2 : -1,
+      });
+    }
+    if n.kind == HIR_ANCHOR {
+      return self.push(NfaState {
+        kind : NFA_ANCHOR,
+        byte_val : 0u8,
+        class_idx : -1,
+        anchor_kind : n.anchor_kind,
+        out1 : next,
+        out2 : -1,
+      });
+    }
+    if n.kind == HIR_CONCAT {
+      let mut cur_next = next;
+      let mut i = n.child_end - 1;
+      while i >= n.child_start {
+        cur_next = self.compile(hir, hir.children.get(i), cur_next);
+        i = i - 1;
+      }
+      return cur_next;
+    }
+    if n.kind == HIR_ALT {
+      let mut i = n.child_end - 1;
+      let mut acc = self.compile(hir, hir.children.get(i), next);
+      i = i - 1;
+      while i >= n.child_start {
+        let lhs = self.compile(hir, hir.children.get(i), next);
+        acc = self.push(NfaState {
+          kind : NFA_SPLIT,
+          byte_val : 0u8,
+          class_idx : -1,
+          anchor_kind : 0,
+          out1 : lhs,
+          out2 : acc,
+        });
+        i = i - 1;
+      }
+      return acc;
+    }
+    if n.kind == HIR_REPEAT {
+      let child = n.child_start;
+      let mut tail = next;
+      if n.max_rep < 0 {
+        // Unbounded tail: `child*` (after `min_rep` mandatory copies).
+        let split_id = self.push(NfaState {
+          kind : NFA_SPLIT,
+          byte_val : 0u8,
+          class_idx : -1,
+          anchor_kind : 0,
+          out1 : -1,
+          out2 : -1,
+        });
+        let body = self.compile(hir, child, split_id);
+        let mut s = self.states.get(split_id);
+        if n.greedy {
+          s.out1 = body;
+          s.out2 = next;
+        } else {
+          s.out1 = next;
+          s.out2 = body;
+        }
+        self.states.set(split_id, s);
+        tail = split_id;
+      } else if n.max_rep > n.min_rep {
+        // Bounded optional copies: `(max_rep - min_rep)` optional repetitions.
+        let opt_count = n.max_rep - n.min_rep;
+        let mut k = 0;
+        while k < opt_count {
+          let body = self.compile(hir, child, tail);
+          if n.greedy {
+            tail = self.push(NfaState {
+              kind : NFA_SPLIT,
+              byte_val : 0u8,
+              class_idx : -1,
+              anchor_kind : 0,
+              out1 : body,
+              out2 : tail,
+            });
+          } else {
+            tail = self.push(NfaState {
+              kind : NFA_SPLIT,
+              byte_val : 0u8,
+              class_idx : -1,
+              anchor_kind : 0,
+              out1 : tail,
+              out2 : body,
+            });
+          }
+          k = k + 1;
+        }
+      }
+      // Mandatory copies: `min_rep` times.
+      let mut m = 0;
+      while m < n.min_rep {
+        tail = self.compile(hir, child, tail);
+        m = m + 1;
+      }
+      return tail;
+    }
+    return next;
+  }
+}
+
+/// Partition bytes `0..256` into minimal equivalence classes based on NFA transitions.
+fn build_byte_classes(states : &Vec<NfaState>, classes : &Vec<u8>, has_word_bound : bool) -> (Vec<u8>, Vec<u8>, Vec<u8>, i32) {
+  // Maintain a split-refinement partition ID per byte (0..255).
+  let mut part = Vec<i32>::with_capacity(256);
+  for _i in 0..256 {
+    part.push(0);
+  }
+  let mut next_part = 1;
+  let mut remap = Vec<i32>::with_capacity(256);
+  for _i in 0..256 {
+    remap.push(-1);
+  }
+
+  // Refine partition by a boolean predicate stored in `mask[0..256]`.
+  let mut mask = Vec<u8>::with_capacity(256);
+  for _i in 0..256 {
+    mask.push(0u8);
+  }
+
+  // Always isolate newline (10) so line boundaries stay distinct.
+  mask.set(10, 1u8);
+  next_part = refine_partition(&mut part, &mask, next_part, &mut remap);
+  mask.set(10, 0u8);
+
+  if has_word_bound {
+    for b in 0..256 {
+      mask.set(b, if is_ascii_word(b as u8) {
+        1u8
+      } else {
+        0u8
+      });
+    }
+    next_part = refine_partition(&mut part, &mask, next_part, &mut remap);
+  }
+
+  let nstates = states.len();
+  for si in 0..nstates {
+    let st = states.get(si);
+    if st.kind == NFA_BYTE {
+      for b in 0..256 {
+        mask.set(b, 0u8);
+      }
+      mask.set(st.byte_val as i32, 1u8);
+      next_part = refine_partition(&mut part, &mask, next_part, &mut remap);
+    } else if st.kind == NFA_CLASS {
+      let base = st.class_idx * 256;
+      for b in 0..256 {
+        mask.set(b, classes.get(base + b));
+      }
+      next_part = refine_partition(&mut part, &mask, next_part, &mut remap);
+    }
+  }
+
+  let mut byte_to_class = Vec<u8>::with_capacity(256);
+  let mut class_rep = Vec<u8>::with_capacity(next_part);
+  let mut class_is_word = Vec<u8>::with_capacity(next_part);
+  for _c in 0..next_part {
+    class_rep.push(0u8);
+    class_is_word.push(0u8);
+  }
+  let mut rep_set = Vec<u8>::with_capacity(next_part);
+  for _c in 0..next_part {
+    rep_set.push(0u8);
+  }
+  for b in 0..256 {
+    let cid = part.get(b);
+    byte_to_class.push(cid as u8);
+    if rep_set.get(cid) == 0u8 {
+      rep_set.set(cid, 1u8);
+      class_rep.set(cid, b as u8);
+      class_is_word.set(cid, if is_ascii_word(b as u8) {
+        1u8
+      } else {
+        0u8
+      });
+    }
+  }
+  return (byte_to_class, class_rep, class_is_word, next_part);
+}
+
+fn refine_partition(part : &mut Vec<i32>, mask : &Vec<u8>, num_parts : i32, remap : &mut Vec<i32>) -> i32 {
+  if num_parts >= 256 {
+    return num_parts;
+  }
+  // Check which existing partitions are split by `mask` (have both 0 and 1 members).
+  let mut has0 = Vec<u8>::with_capacity(num_parts);
+  let mut has1 = Vec<u8>::with_capacity(num_parts);
+  for p in 0..num_parts {
+    has0.push(0u8);
+    has1.push(0u8);
+    remap.set(p, -1);
+  }
+  for b in 0..256 {
+    let p = part.get(b);
+    if mask.get(b) != 0u8 {
+      has1.set(p, 1u8);
+    } else {
+      has0.set(p, 1u8);
+    }
+  }
+  let mut next_id = num_parts;
+  for p in 0..num_parts {
+    if has0.get(p) != 0u8 && has1.get(p) != 0u8 {
+      remap.set(p, next_id);
+      next_id = next_id + 1;
+    }
+  }
+  if next_id == num_parts {
+    return num_parts;
+  }
+  for b in 0..256 {
+    if mask.get(b) != 0u8 {
+      let np = remap.get(part.get(b));
+      if np >= 0 {
+        part.set(b, np);
+      }
+    }
+  }
+  return next_id;
+}
+
+/// Check if an HIR root always requires starting at start-of-line (`^` or `\A`).
+fn is_root_start_anchored(hir : &Hir, id : i32) -> bool {
+  let n = hir.nodes.get(id);
+  if n.kind == HIR_ANCHOR {
+    return n.anchor_kind == ANCHOR_START_LINE || n.anchor_kind == ANCHOR_START_TEXT;
+  }
+  if n.kind == HIR_CONCAT && n.child_start < n.child_end {
+    return is_root_start_anchored(hir, hir.children.get(n.child_start));
+  }
+  if n.kind == HIR_ALT && n.child_start < n.child_end {
+    let mut i = n.child_start;
+    while i < n.child_end {
+      if !is_root_start_anchored(hir, hir.children.get(i)) {
+        return false;
+      }
+      i = i + 1;
+    }
+    return true;
+  }
+  return false;
+}
+
+impl CompiledRegex {
+  pub fn compile(
+    patterns : &Vec<Vec<u8>>,
+    fixed : bool,
+    icase : bool,
+    word : bool,
+    line : bool
+  ) -> Result<CompiledRegex, String> {
+    let hir = parse_patterns(patterns, fixed, icase, word, line)?;
+    let fast = analyze_exact_literals(&hir);
+    let pf = build_prefilter_for_hir(&hir, &fast);
+
+    let mut b = NfaBuilder::new();
+    let match_id = b.push(NfaState {
+      kind : NFA_MATCH,
+      byte_val : 0u8,
+      class_idx : -1,
+      anchor_kind : 0,
+      out1 : -1,
+      out2 : -1,
+    });
+    let anchored_start = b.compile(&hir, hir.root, match_id);
+    // Unanchored start: `(?s:.)*?` followed by `anchored_start`.
+    let split_id = b.push(NfaState {
+      kind : NFA_SPLIT,
+      byte_val : 0u8,
+      class_idx : -1,
+      anchor_kind : 0,
+      out1 : anchored_start,
+      out2 : -1,
+    });
+    let any_id = b.push(NfaState {
+      kind : NFA_ANY,
+      byte_val : 0u8,
+      class_idx : -1,
+      anchor_kind : 0,
+      out1 : split_id,
+      out2 : -1,
+    });
+    let mut s_split = b.states.get(split_id);
+    s_split.out2 = any_id;
+    b.states.set(split_id, s_split);
+
+    let is_anchored = is_root_start_anchored(&hir, hir.root);
+    let unanchored_start = if is_anchored {
+      anchored_start
+    } else {
+      split_id
+    };
+
+    let (b2c, crep, cword, ncls) = build_byte_classes(&b.states, &hir.classes, hir.has_word_bound);
+
+    let mut compiled = CompiledRegex {
+      prefilter : pf,
+      fast_lit : fast.is_literal && !fast.lits.is_empty(),
+      fast_start_anchor : fast.start_anchored,
+      fast_end_anchor : fast.end_anchored,
+      fast_word_bound : fast.word_bounded,
+      states : b.states,
+      classes : hir.classes,
+      anchored_start : anchored_start,
+      unanchored_start : unanchored_start,
+      has_word_bound : hir.has_word_bound,
+      has_start_anchor : hir.has_start_anchor,
+      has_end_anchor : hir.has_end_anchor,
+      byte_to_class : b2c,
+      class_rep : crep,
+      class_is_word : cword,
+      num_classes : ncls,
+      matches_empty_line : false,
+      is_line_start_anchored : is_anchored,
+    };
+    // Probe whether an empty line matches.
+    let mut probe_cache = RegexCache::new(&compiled);
+    let empty_v = Vec<u8>::new();
+    let empty_sl = empty_v.as_slice_all();
+    compiled.matches_empty_line = compiled.is_match_line(&empty_sl, &mut probe_cache);
+    return Result<CompiledRegex, String>::Ok(compiled);
+  }
+
+  /// True when the entire search can run directly on the SIMD prefilter without DFA/PikeVM.
+  pub fn is_pure_prefilter(self : &CompiledRegex) -> bool {
+    return self.fast_lit && self.prefilter.is_active();
+  }
+
+  /// Check fast-path anchor / word-boundary constraints for a verified prefilter literal hit
+  /// `[hit_start, hit_end)` inside a line `[line_start, line_end)` of `buf`.
+  pub fn verify_fast_hit(self : &CompiledRegex, buf : &Slice<u8>, line_start : i32, line_end : i32, hit_start : i32, hit_end : i32) -> bool {
+    if self.fast_start_anchor && hit_start != line_start {
+      return false;
+    }
+    if self.fast_end_anchor && hit_end != line_end {
+      return false;
+    }
+    if self.fast_word_bound {
+      let before_word = hit_start > line_start && is_ascii_word(buf[hit_start - 1]);
+      let first_word = hit_start < hit_end && is_ascii_word(buf[hit_start]);
+      if before_word == first_word {
+        return false;
+      }
+      let last_word = hit_start < hit_end && is_ascii_word(buf[hit_end - 1]);
+      let after_word = hit_end < line_end && is_ascii_word(buf[hit_end]);
+      if last_word == after_word {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Fast line-level match test (no trailing `\n` in `line`). Uses Lazy DFA with O(n) guarantee.
+  pub fn is_match_line(self : &CompiledRegex, line : &Slice<u8>, cache : &mut RegexCache) -> bool {
+    if self.fast_lit && self.prefilter.is_active() {
+      let n = line.len();
+      let mut pos = 0;
+      loop {
+        let h = self.prefilter.find(line, pos);
+        if h.start < 0 {
+          return false;
+        }
+        if self.verify_fast_hit(line, 0, n, h.start, h.end) {
+          return true;
+        }
+        pos = h.start + 1;
+        if pos > n {
+          return false;
+        }
+      }
+    }
+    return dfa_is_match_line(self, line, cache);
+  }
+
+  /// Find the leftmost-first match `[start, end)` at or after `from` in `line` (no `\n`).
+  /// Returns `MatchSpan { start: -1, end: -1 }` if no match exists.
+  pub fn find_in_line(self : &CompiledRegex, line : &Slice<u8>, from : i32, cache : &mut RegexCache) -> MatchSpan {
+    let n = line.len();
+    if from > n {
+      return MatchSpan {
+        start : -1, end : -1
+      };
+    }
+    if self.fast_lit && self.prefilter.is_active() {
+      let mut pos = from;
+      loop {
+        let h = self.prefilter.find(line, pos);
+        if h.start < 0 {
+          return MatchSpan {
+            start : -1, end : -1
+          };
+        }
+        if self.verify_fast_hit(line, 0, n, h.start, h.end) {
+          return MatchSpan {
+            start : h.start, end : h.end
+          };
+        }
+        pos = h.start + 1;
+        if pos > n {
+          return MatchSpan {
+            start : -1, end : -1
+          };
+        }
+      }
+    }
+    return pikevm_find_in_line(self, line, from, cache);
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// Per-Worker Lock-Free Lazy DFA + PikeVM Scratch Cache
+//===----------------------------------------------------------------------===//
+
+const DFA_UNKNOWN : i32 = -1;
+const DFA_DEAD : i32 = 0;
+const DFA_MATCH_NOW : i32 = 1;
+const DFA_FIRST_REAL : i32 = 2;
+
+const DFA_FLAG_MATCH : u8 = 1u8;
+const DFA_FLAG_MATCH_EOL : u8 = 2u8;
+const DFA_FLAG_PREV_WORD : u8 = 4u8;
+
+const MAX_DFA_STATES : i32 = 4096;
+
+/// Key identifying a DFA state: sorted NFA state IDs plus `prev_word` bit (packed into `u64` hash + slice).
+struct DfaStateKey {
+  words : Vec<i32>, // element 0 is `prev_word` (0 or 1), elements 1.. are sorted NFA state IDs
+}
+
+impl PartialEq for DfaStateKey {
+  fn eq(self : &DfaStateKey, other : &DfaStateKey) -> bool {
+    return self.words == other.words;
+  }
+}
+
+impl Eq for DfaStateKey {}
+
+impl Hash for DfaStateKey {
+  fn hash<H : Hasher>(self : &DfaStateKey, state : &mut H) -> i32 {
+    return self.words.hash(state);
+  }
+}
+
+/// Per-worker mutable scratchpad and Lazy DFA cache (never shared across threads).
+struct RegexCache {
+  stride : i32,
+  // Flat DFA transition table: `trans[state * stride + cls]`.
+  trans : Vec<i32>,
+  flags : Vec<u8>,
+  // Stored NFA state sets for each DFA state `s >= DFA_FIRST_REAL`:
+  // state `s`'s NFA state IDs live at `set_data[set_starts[s]..set_ends[s]]`.
+  set_data : Vec<i32>,
+  set_starts : Vec<i32>,
+  set_ends : Vec<i32>,
+  key_to_state : HashMap<DfaStateKey, i32>,
+  start_bol : i32,
+  // Reusable NFA closure / PikeVM scratch buffers.
+  gen : i32,
+  seen : Vec<i32>,
+  stack : Vec<i32>,
+  cur_set : Vec<i32>,
+  next_set : Vec<i32>,
+  // PikeVM thread lists: `(nfa_state, match_start_pos)`.
+  pike_cur_st : Vec<i32>,
+  pike_cur_start : Vec<i32>,
+  pike_next_st : Vec<i32>,
+  pike_next_start : Vec<i32>,
+}
+
+impl RegexCache {
+  pub fn new(re : &CompiledRegex) -> RegexCache {
+    let nstates = re.states.len();
+    let mut seen = Vec<i32>::with_capacity(nstates);
+    for _i in 0..nstates {
+      seen.push(0);
+    }
+    let mut cache = RegexCache {
+      stride : re.num_classes,
+      trans : Vec<i32>::new(),
+      flags : Vec<u8>::new(),
+      set_data : Vec<i32>::new(),
+      set_starts : Vec<i32>::new(),
+      set_ends : Vec<i32>::new(),
+      key_to_state : HashMap<DfaStateKey, i32>::new(),
+      start_bol : DFA_UNKNOWN,
+      gen : 1,
+      seen : seen,
+      stack : Vec<i32>::with_capacity(64),
+      cur_set : Vec<i32>::with_capacity(64),
+      next_set : Vec<i32>::with_capacity(64),
+      pike_cur_st : Vec<i32>::with_capacity(64),
+      pike_cur_start : Vec<i32>::with_capacity(64),
+      pike_next_st : Vec<i32>::with_capacity(64),
+      pike_next_start : Vec<i32>::with_capacity(64),
+    };
+    cache.reset_dfa();
+    return cache;
+  }
+
+  fn reset_dfa(self : &mut RegexCache) -> void {
+    self.trans.clear();
+    self.flags.clear();
+    self.set_data.clear();
+    self.set_starts.clear();
+    self.set_ends.clear();
+    self.key_to_state = HashMap<DfaStateKey, i32>::new();
+    self.start_bol = DFA_UNKNOWN;
+    // State 0 = DFA_DEAD
+    self.flags.push(0u8);
+    self.set_starts.push(0);
+    self.set_ends.push(0);
+    for _c in 0..self.stride {
+      self.trans.push(DFA_DEAD);
+    }
+    // State 1 = DFA_MATCH_NOW
+    self.flags.push(DFA_FLAG_MATCH);
+    self.set_starts.push(0);
+    self.set_ends.push(0);
+    for _c in 0..self.stride {
+      self.trans.push(DFA_MATCH_NOW);
+    }
+  }
+
+  fn next_gen(self : &mut RegexCache) -> i32 {
+    self.gen = self.gen + 1;
+    if self.gen > 2000000000 {
+      for i in 0..self.seen.len() {
+        self.seen.set(i, 0);
+      }
+      self.gen = 1;
+    }
+    return self.gen;
+  }
+}
+
+fn sort_i32_vec(v : &mut Vec<i32>) -> void {
+  let n = v.len();
+  let mut i = 1;
+  while i < n {
+    let key = v.get(i);
+    let mut j = i - 1;
+    while j >= 0 && v.get(j) > key {
+      v.set(j + 1, v.get(j));
+      j = j - 1;
+    }
+    v.set(j + 1, key);
+    i = i + 1;
+  }
+}
+
+/// Compute epsilon closure from `cache.stack` into `out_set`, evaluating anchors with
+/// `(at_bol, at_eol, resolve_word, prev_word, next_word)`.
+/// When `resolve_word == false`, word-boundary states (`ANCHOR_WORD_BOUND` / `ANCHOR_NON_WORD_BOUND`)
+/// and `$` (`ANCHOR_END_LINE` / `ANCHOR_END_TEXT`) are kept in `out_set` to be resolved at the next byte or EOL!
+/// Returns true if `NFA_MATCH` is reached.
+fn epsilon_closure(
+  re : &CompiledRegex,
+  cache : &mut RegexCache,
+  at_bol : bool,
+  at_eol : bool,
+  resolve_word : bool,
+  prev_word : bool,
+  next_word : bool,
+  out_is_cur : bool
+) -> bool {
+  let g = cache.next_gen();
+  if out_is_cur {
+    cache.cur_set.clear();
+  } else {
+    cache.next_set.clear();
+  }
+  let mut matched = false;
+  while !cache.stack.is_empty() {
+    let sid = cache.stack.pop().unwrap();
+    if cache.seen.get(sid) == g {
+      continue;
+    }
+    cache.seen.set(sid, g);
+    let st = re.states.get(sid);
+    if st.kind == NFA_MATCH {
+      matched = true;
+      continue;
+    }
+    if st.kind == NFA_JMP {
+      cache.stack.push(st.out1);
+      continue;
+    }
+    if st.kind == NFA_SPLIT {
+      cache.stack.push(st.out2);
+      cache.stack.push(st.out1);
+      continue;
+    }
+    if st.kind == NFA_ANCHOR {
+      let ak = st.anchor_kind;
+      if ak == ANCHOR_START_LINE || ak == ANCHOR_START_TEXT {
+        if at_bol {
+          cache.stack.push(st.out1);
+        }
+        continue;
+      }
+      if ak == ANCHOR_END_LINE || ak == ANCHOR_END_TEXT {
+        if at_eol {
+          cache.stack.push(st.out1);
+        } else if !resolve_word {
+          // Keep `$` pending until EOL is checked!
+          if out_is_cur {
+            cache.cur_set.push(sid);
+          } else {
+            cache.next_set.push(sid);
+          }
+        }
+        continue;
+      }
+      if ak == ANCHOR_WORD_BOUND {
+        if resolve_word {
+          if prev_word != next_word {
+            cache.stack.push(st.out1);
+          }
+        } else {
+          if out_is_cur {
+            cache.cur_set.push(sid);
+          } else {
+            cache.next_set.push(sid);
+          }
+        }
+        continue;
+      }
+      if ak == ANCHOR_NON_WORD_BOUND {
+        if resolve_word {
+          if prev_word == next_word {
+            cache.stack.push(st.out1);
+          }
+        } else {
+          if out_is_cur {
+            cache.cur_set.push(sid);
+          } else {
+            cache.next_set.push(sid);
+          }
+        }
+        continue;
+      }
+    }
+    // Byte-consuming state (`NFA_BYTE`, `NFA_CLASS`, `NFA_ANY`): keep in DFA state set.
+    if out_is_cur {
+      cache.cur_set.push(sid);
+    } else {
+      cache.next_set.push(sid);
+    }
+  }
+  return matched;
+}
+
+fn intern_dfa_state(
+  re : &CompiledRegex,
+  cache : &mut RegexCache,
+  prev_word : bool,
+  already_matched : bool
+) -> i32 {
+  if already_matched {
+    return DFA_MATCH_NOW;
+  }
+  if cache.cur_set.is_empty() {
+    return DFA_DEAD;
+  }
+  sort_i32_vec(&mut cache.cur_set);
+  let mut key_words = Vec<i32>::with_capacity(cache.cur_set.len() + 1);
+  key_words.push(if prev_word && re.has_word_bound {
+    1
+  } else {
+    0
+  });
+  for i in 0..cache.cur_set.len() {
+    key_words.push(cache.cur_set.get(i));
+  }
+  let key = DfaStateKey {
+    words : key_words
+  };
+  match cache.key_to_state.get(&key) {
+    Option<&i32>::Some(existing) => {
+      return *existing;
+    }
+    Option<&i32>::None => {}
+  }
+
+  let new_id = cache.flags.len();
+  // Check if this state matches at EOL (`at_eol = true`, `next_word = false`).
+  let mut match_eol = false;
+  if re.has_end_anchor || re.has_word_bound {
+    cache.stack.clear();
+    for i in 0..cache.cur_set.len() {
+      cache.stack.push(cache.cur_set.get(i));
+    }
+    match_eol = epsilon_closure(re, cache, false, true, true, prev_word, false, false);
+  }
+  let mut fl : u8 = 0u8;
+  if match_eol {
+    fl = fl | DFA_FLAG_MATCH_EOL;
+  }
+  if prev_word && re.has_word_bound {
+    fl = fl | DFA_FLAG_PREV_WORD;
+  }
+  cache.flags.push(fl);
+
+  let s_start = cache.set_data.len();
+  for i in 0..cache.cur_set.len() {
+    cache.set_data.push(cache.cur_set.get(i));
+  }
+  let s_end = cache.set_data.len();
+  cache.set_starts.push(s_start);
+  cache.set_ends.push(s_end);
+  for _c in 0..cache.stride {
+    cache.trans.push(DFA_UNKNOWN);
+  }
+  let _ = cache.key_to_state.insert(key, new_id);
+  return new_id;
+}
+
+fn dfa_ensure_start_bol(re : &CompiledRegex, cache : &mut RegexCache) -> i32 {
+  if cache.start_bol != DFA_UNKNOWN {
+    return cache.start_bol;
+  }
+  cache.stack.clear();
+  cache.stack.push(re.unanchored_start);
+  let matched = epsilon_closure(re, cache, true, false, false, false, false, true);
+  let st = intern_dfa_state(re, cache, false, matched);
+  let st_off = if st >= DFA_FIRST_REAL {
+    st * cache.stride
+  } else {
+    st
+  };
+  cache.start_bol = st_off;
+  return st_off;
+}
+
+fn dfa_compute_next(re : &CompiledRegex, cache : &mut RegexCache, state_off : i32, cls : i32) -> i32 {
+  if cache.flags.len() >= MAX_DFA_STATES {
+    cache.reset_dfa();
+    // Returning DFA_UNKNOWN signals caller to fall back cleanly to PikeVM on this line.
+    return DFA_UNKNOWN;
+  }
+  let state_id = state_off / cache.stride;
+  let s_start = cache.set_starts.get(state_id);
+  let s_end = cache.set_ends.get(state_id);
+  let prev_word = (cache.flags.get(state_id) & DFA_FLAG_PREV_WORD) != 0u8;
+  let rep_byte = re.class_rep.get(cls);
+  let next_word = re.class_is_word.get(cls) != 0u8;
+
+  // Step 1: If `\b`/`\B` are present, resolve deferred word boundaries against `next_word` first.
+  if re.has_word_bound {
+    cache.stack.clear();
+    let mut k = s_start;
+    while k < s_end {
+      cache.stack.push(cache.set_data.get(k));
+      k = k + 1;
+    }
+    let matched_before_byte = epsilon_closure(re, cache, false, false, true, prev_word, next_word, false);
+    if matched_before_byte {
+      cache.trans.set(state_off + cls, DFA_MATCH_NOW);
+      return DFA_MATCH_NOW;
+    }
+    // Step 2: Advance consuming states in `cache.next_set` on `rep_byte`.
+    cache.stack.clear();
+    let mut j = 0;
+    let nn = cache.next_set.len();
+    while j < nn {
+      let sid = cache.next_set.get(j);
+      let st = re.states.get(sid);
+      if st.kind == NFA_BYTE {
+        if st.byte_val == rep_byte {
+          cache.stack.push(st.out1);
+        }
+      } else if st.kind == NFA_CLASS {
+        if re.classes.get(st.class_idx * 256 + (rep_byte as i32)) != 0u8 {
+          cache.stack.push(st.out1);
+        }
+      } else if st.kind == NFA_ANY {
+        cache.stack.push(st.out1);
+      }
+      j = j + 1;
+    }
+  } else {
+    cache.stack.clear();
+    let mut k = s_start;
+    while k < s_end {
+      let sid = cache.set_data.get(k);
+      let st = re.states.get(sid);
+      if st.kind == NFA_BYTE {
+        if st.byte_val == rep_byte {
+          cache.stack.push(st.out1);
+        }
+      } else if st.kind == NFA_CLASS {
+        if re.classes.get(st.class_idx * 256 + (rep_byte as i32)) != 0u8 {
+          cache.stack.push(st.out1);
+        }
+      } else if st.kind == NFA_ANY {
+        cache.stack.push(st.out1);
+      }
+      k = k + 1;
+    }
+  }
+
+  // Step 3: Epsilon closure after consuming `rep_byte` (deferring `$` and `\b`/`\B`).
+  let matched = epsilon_closure(re, cache, false, false, false, next_word, false, true);
+  let target = intern_dfa_state(re, cache, next_word, matched);
+  let target_off = if target >= DFA_FIRST_REAL {
+    target * cache.stride
+  } else {
+    target
+  };
+  cache.trans.set(state_off + cls, target_off);
+  return target_off;
+}
+
+/// Pure zero-call inner DFA stepper: 4x unrolled with pre-multiplied state offsets (0 IMULs,
+/// 0 flags loads, 1 `< 2` check per byte!). Returns `(stop_pos, stop_state, prev_state_off)`.
+fn dfa_step_fast(
+  b2c : &Slice<u8>,
+  tr : &Slice<i32>,
+  line : &Slice<u8>,
+  start_pos : i32,
+  start_off : i32
+) -> (i32, i32, i32) {
+  let n = line.len();
+  let mut i = start_pos;
+  let mut st_off = start_off;
+  while i + 4 <= n {
+    let n0 = tr[st_off + (b2c[line[i] as i32] as i32)];
+    if n0 < 2 {
+      return (i, n0, st_off);
+    }
+    let n1 = tr[n0 + (b2c[line[i + 1] as i32] as i32)];
+    if n1 < 2 {
+      return (i + 1, n1, n0);
+    }
+    let n2 = tr[n1 + (b2c[line[i + 2] as i32] as i32)];
+    if n2 < 2 {
+      return (i + 2, n2, n1);
+    }
+    let n3 = tr[n2 + (b2c[line[i + 3] as i32] as i32)];
+    if n3 < 2 {
+      return (i + 3, n3, n2);
+    }
+    st_off = n3;
+    i = i + 4;
+  }
+  while i < n {
+    let nxt = tr[st_off + (b2c[line[i] as i32] as i32)];
+    if nxt < 2 {
+      return (i, nxt, st_off);
+    }
+    st_off = nxt;
+    i = i + 1;
+  }
+  return (i, st_off, st_off);
+}
+
+/// Guaranteed O(n) Lazy DFA line match with pre-multiplied 4x-unrolled transition stepping.
+pub fn dfa_is_match_line(re : &CompiledRegex, line : &Slice<u8>, cache : &mut RegexCache) -> bool {
+  let mut st_off = dfa_ensure_start_bol(re, cache);
+  if st_off == DFA_MATCH_NOW {
+    return true;
+  }
+  if st_off == DFA_DEAD {
+    return false;
+  }
+  let n = line.len();
+  let stride = cache.stride;
+  let b2c = re.byte_to_class.as_slice_all();
+  let mut i = 0;
+  while i < n {
+    let tr = cache.trans.as_slice_all();
+    let (stop_i, stop_st, prev_off) = dfa_step_fast(&b2c, &tr, line, i, st_off);
+    drop(tr);
+    if stop_i >= n {
+      st_off = stop_st;
+      break;
+    }
+    if stop_st == DFA_MATCH_NOW {
+      return true;
+    }
+    if stop_st == DFA_DEAD {
+      return false;
+    }
+    let cls = b2c[line[stop_i] as i32] as i32;
+    let next = dfa_compute_next(re, cache, prev_off, cls);
+    if next == DFA_UNKNOWN {
+      let sp = pikevm_find_in_line(re, line, 0, cache);
+      return sp.start >= 0;
+    }
+    if next == DFA_MATCH_NOW {
+      return true;
+    }
+    if next == DFA_DEAD {
+      return false;
+    }
+    st_off = next;
+    i = stop_i + 1;
+  }
+  if st_off < DFA_FIRST_REAL {
+    return st_off == DFA_MATCH_NOW;
+  }
+  return (cache.flags.get(st_off / stride) & DFA_FLAG_MATCH_EOL) != 0u8;
+}
+
+//===----------------------------------------------------------------------===//
+// PikeVM: Exact Leftmost-First Match Spans `(start, end)`
+//===----------------------------------------------------------------------===//
+
+fn pike_add_thread(
+  re : &CompiledRegex,
+  cache : &mut RegexCache,
+  sid : i32,
+  start_pos : i32,
+  line : &Slice<u8>,
+  pos : i32,
+  g : i32,
+  to_next : bool
+) -> bool {
+  // Iterative explicit DFS preserving leftmost-first branch priority (`out1` before `out2`).
+  // We reuse `cache.stack` as `(sid)` stack since `start_pos` is identical for one add call.
+  cache.stack.clear();
+  cache.stack.push(sid);
+  let n = line.len();
+  while !cache.stack.is_empty() {
+    let cur = cache.stack.pop().unwrap();
+    if cache.seen.get(cur) == g {
+      continue;
+    }
+    cache.seen.set(cur, g);
+    let st = re.states.get(cur);
+    if st.kind == NFA_MATCH {
+      if to_next {
+        cache.pike_next_st.push(cur);
+        cache.pike_next_start.push(start_pos);
+      } else {
+        cache.pike_cur_st.push(cur);
+        cache.pike_cur_start.push(start_pos);
+      }
+      return true;
+    }
+    if st.kind == NFA_JMP {
+      cache.stack.push(st.out1);
+      continue;
+    }
+    if st.kind == NFA_SPLIT {
+      // Push `out2` first so `out1` pops first (leftmost-first greedy/lazy priority!).
+      cache.stack.push(st.out2);
+      cache.stack.push(st.out1);
+      continue;
+    }
+    if st.kind == NFA_ANCHOR {
+      let ak = st.anchor_kind;
+      let ok = if ak == ANCHOR_START_LINE || ak == ANCHOR_START_TEXT {
+        pos == 0
+      } else if ak == ANCHOR_END_LINE || ak == ANCHOR_END_TEXT {
+        pos == n
+      } else if ak == ANCHOR_WORD_BOUND {
+        let pw = pos > 0 && is_ascii_word(line[pos - 1]);
+        let nw = pos < n && is_ascii_word(line[pos]);
+        pw != nw
+      } else {
+        let pw = pos > 0 && is_ascii_word(line[pos - 1]);
+        let nw = pos < n && is_ascii_word(line[pos]);
+        pw == nw
+      };
+      if ok {
+        cache.stack.push(st.out1);
+      }
+      continue;
+    }
+    if to_next {
+      cache.pike_next_st.push(cur);
+      cache.pike_next_start.push(start_pos);
+    } else {
+      cache.pike_cur_st.push(cur);
+      cache.pike_cur_start.push(start_pos);
+    }
+  }
+  return false;
+}
+
+/// Find the leftmost-first match `[start, end)` in `line` starting at or after `from`.
+pub fn pikevm_find_in_line(re : &CompiledRegex, line : &Slice<u8>, from : i32, cache : &mut RegexCache) -> MatchSpan {
+  let n = line.len();
+  cache.pike_cur_st.clear();
+  cache.pike_cur_start.clear();
+  let mut best_start = -1;
+  let mut best_end = -1;
+  let mut pos = from;
+  let g0 = cache.next_gen();
+  let _ = pike_add_thread(re, cache, re.anchored_start, pos, line, pos, g0, false);
+
+  loop {
+    cache.pike_next_st.clear();
+    cache.pike_next_start.clear();
+    let g_next = cache.next_gen();
+    let nthreads = cache.pike_cur_st.len();
+    let mut t = 0;
+    let mut found_match_in_cur = false;
+    while t < nthreads {
+      let sid = cache.pike_cur_st.get(t);
+      let s_pos = cache.pike_cur_start.get(t);
+      let st = re.states.get(sid);
+      if st.kind == NFA_MATCH {
+        best_start = s_pos;
+        best_end = pos;
+        found_match_in_cur = true;
+        // Leftmost-first priority: drop lower-priority threads once this thread matches!
+        break;
+      }
+      if pos < n {
+        let b = line[pos];
+        let mut advance = false;
+        if st.kind == NFA_BYTE {
+          advance = st.byte_val == b;
+        } else if st.kind == NFA_CLASS {
+          advance = re.classes.get(st.class_idx * 256 + (b as i32)) != 0u8;
+        } else if st.kind == NFA_ANY {
+          advance = true;
+        }
+        if advance {
+          let _ = pike_add_thread(re, cache, st.out1, s_pos, line, pos + 1, g_next, true);
+        }
+      }
+      t = t + 1;
+    }
+
+    if pos >= n {
+      break;
+    }
+    pos = pos + 1;
+    // Start a new unanchored match attempt at `pos` ONLY if we haven't found any match yet
+    // and the pattern isn't strictly `^`-anchored.
+    if best_start < 0 && !re.is_line_start_anchored {
+      let _ = pike_add_thread(re, cache, re.anchored_start, pos, line, pos, g_next, true);
+    }
+    // Swap `cur` and `next`.
+    cache.pike_cur_st.clear();
+    cache.pike_cur_start.clear();
+    let nn = cache.pike_next_st.len();
+    for k in 0..nn {
+      cache.pike_cur_st.push(cache.pike_next_st.get(k));
+      cache.pike_cur_start.push(cache.pike_next_start.get(k));
+    }
+    if cache.pike_cur_st.is_empty() && (best_start >= 0 || re.is_line_start_anchored) {
+      break;
+    }
+    if found_match_in_cur && cache.pike_cur_st.is_empty() {
+      break;
+    }
+  }
+  return MatchSpan {
+    start : best_start, end : best_end
+  };
+}

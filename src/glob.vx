@@ -1,0 +1,643 @@
+//===- glob.vx - Fast gitignore, glob, and file-type matcher -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Pure safe Vx (0 unsafe blocks) matcher for .gitignore / .ignore / .rgignore,
+// --glob / --iglob, and -t / -T file types.
+
+import core::slice;
+import std::string;
+import std::vec;
+import vx_grep::bytes;
+
+const GLOB_EXACT : i32 = 0;   // exact match (no wildcards)
+const GLOB_SUFFIX : i32 = 1;  // `*.ext` or `*suffix` (no other wildcards)
+const GLOB_PREFIX : i32 = 2;  // `prefix*` (no other wildcards)
+const GLOB_FULL : i32 = 3;    // general glob supporting *, **, ?, [...]
+
+struct GlobRule {
+  kind : i32,
+  negated : bool,
+  dir_only : bool,
+  // When true, matches against relative path from `base_depth`; else basename only.
+  anchored : bool,
+  icase : bool,
+  // Byte offset inside the containing `IgnoreRules::pat_data` buffer.
+  pat_start : i32,
+  pat_end : i32,
+  // Base path prefix length inside the walked relative path where this rule's .gitignore lives.
+  // 0 for root .gitignore or CLI --glob.
+  base_len : i32,
+}
+
+impl Copy for GlobRule {}
+
+/// Flat list of compiled glob/ignore rules (cloneable for child directory scopes).
+struct IgnoreRules {
+  rules : Vec<GlobRule>,
+  pat_data : Vec<u8>,
+  // True when this directory or an ancestor contains a `.git` directory or file
+  // (matches ripgrep's default `--require-git` rule for `.gitignore` files).
+  in_git_repo : bool,
+}
+
+impl IgnoreRules {
+  pub fn new() -> IgnoreRules {
+    return IgnoreRules {
+      rules : Vec<GlobRule>::new(),
+      pat_data : Vec<u8>::new(),
+      in_git_repo : false,
+    };
+  }
+
+  pub fn is_empty(self : &IgnoreRules) -> bool {
+    return self.rules.is_empty();
+  }
+
+  pub fn len(self : &IgnoreRules) -> i32 {
+    return self.rules.len();
+  }
+
+  pub fn clone_rules(self : &IgnoreRules) -> IgnoreRules {
+    let mut r = Vec<GlobRule>::with_capacity(self.rules.len());
+    for i in 0..self.rules.len() {
+      r.push(self.rules.get(i));
+    }
+    return IgnoreRules {
+      rules : r,
+      pat_data : clone_vec_u8(&self.pat_data),
+      in_git_repo : self.in_git_repo,
+    };
+  }
+
+  /// Truncate back to `(rule_count, data_len)` when ascending a directory in DFS.
+  pub fn truncate_to(self : &mut IgnoreRules, rule_count : i32, data_len : i32) -> void {
+    self.rules.truncate(rule_count);
+    self.pat_data.truncate(data_len);
+  }
+
+  pub fn data_len(self : &IgnoreRules) -> i32 {
+    return self.pat_data.len();
+  }
+
+  /// Add one compiled glob/gitignore pattern line.
+  /// `base_len`: length of the relative directory prefix where this ignore file lives (0 for root).
+  pub fn add_pattern(self : &mut IgnoreRules, raw : &Slice<u8>, base_len : i32, icase : bool, is_cli_glob : bool) -> void {
+    let mut start = 0;
+    let mut end = raw.len();
+    // Strip trailing '\r'
+    if end > start && raw[end - 1] == BYTE_CR {
+      end = end - 1;
+    }
+    if !is_cli_glob {
+      // Trim unescaped trailing spaces in .gitignore
+      while end > start && raw[end - 1] == BYTE_SPACE {
+        if end - 2 >= start && raw[end - 2] == BYTE_BACKSLASH {
+          break;
+        }
+        end = end - 1;
+      }
+    }
+    if start >= end {
+      return;
+    }
+    if !is_cli_glob && raw[start] == BYTE_HASH {
+      return;
+    }
+    let mut negated = false;
+    if raw[start] == BYTE_EXCL {
+      negated = true;
+      start = start + 1;
+    } else if !is_cli_glob && raw[start] == BYTE_BACKSLASH && start + 1 < end && (raw[start + 1] == BYTE_HASH || raw[start + 1] == BYTE_EXCL) {
+      start = start + 1;
+    }
+    if start >= end {
+      return;
+    }
+    let mut dir_only = false;
+    if raw[end - 1] == BYTE_SLASH {
+      dir_only = true;
+      end = end - 1;
+    }
+    if start >= end {
+      return;
+    }
+    // Determine if pattern is path-anchored (leading '/' or contains internal '/').
+    let mut anchored = false;
+    if raw[start] == BYTE_SLASH {
+      anchored = true;
+      start = start + 1;
+    } else {
+      let mut k = start;
+      while k < end {
+        if raw[k] == BYTE_SLASH {
+          anchored = true;
+          break;
+        }
+        k = k + 1;
+      }
+    }
+    if start >= end {
+      return;
+    }
+    // Strip leading `**/` on anchored patterns (equivalent to unanchored basename/subpath match).
+    if start + 3 <= end && raw[start] == BYTE_STAR && raw[start + 1] == BYTE_STAR && raw[start + 2] == BYTE_SLASH {
+      let mut has_more_slash = false;
+      let mut k = start + 3;
+      while k < end {
+        if raw[k] == BYTE_SLASH {
+          has_more_slash = true;
+          break;
+        }
+        k = k + 1;
+      }
+      if !has_more_slash {
+        start = start + 3;
+        anchored = false;
+      }
+    }
+
+    // Classify pattern for fast-path matching.
+    let pat_len = end - start;
+    let mut star_count = 0;
+    let mut first_star = -1;
+    let mut has_special = false;
+    let mut k = start;
+    while k < end {
+      let b = raw[k];
+      if b == BYTE_STAR {
+        star_count = star_count + 1;
+        if first_star < 0 {
+          first_star = k - start;
+        }
+      } else if b == BYTE_QUESTION || b == BYTE_LBRACKET || b == BYTE_BACKSLASH || b == BYTE_LBRACE {
+        has_special = true;
+      }
+      k = k + 1;
+    }
+
+    let mut kind = GLOB_FULL;
+    let mut store_start = start;
+    let mut store_end = end;
+    if !has_special {
+      if star_count == 0 {
+        kind = GLOB_EXACT;
+      } else if star_count == 1 && first_star == 0 && !anchored {
+        kind = GLOB_SUFFIX;
+        store_start = start + 1;
+      } else if star_count == 1 && first_star == pat_len - 1 && !anchored {
+        kind = GLOB_PREFIX;
+        store_end = end - 1;
+      }
+    }
+
+    let p_start = self.pat_data.len();
+    let mut idx = store_start;
+    while idx < store_end {
+      let b = raw[idx];
+      self.pat_data.push(if icase {
+        ascii_lower(b)
+      } else {
+        b
+      });
+      idx = idx + 1;
+    }
+    let p_end = self.pat_data.len();
+
+    self.rules.push(GlobRule {
+      kind : kind,
+      negated : negated,
+      dir_only : dir_only,
+      anchored : anchored,
+      icase : icase,
+      pat_start : p_start,
+      pat_end : p_end,
+      base_len : base_len,
+    });
+  }
+
+  /// Parse an entire `.gitignore` / `.ignore` / `.rgignore` file buffer and append its rules.
+  pub fn parse_ignore_file(self : &mut IgnoreRules, content : &Slice<u8>, base_len : i32) -> void {
+    let n = content.len();
+    let mut pos = 0;
+    while pos < n {
+      let nl = find_byte_from(content, BYTE_NL, pos);
+      let line_end = if nl < 0 {
+        n
+      } else {
+        nl
+      };
+      if line_end > pos {
+        let line = content.slice(pos, line_end);
+        self.add_pattern(&line, base_len, false, false);
+      }
+      if nl < 0 {
+        break;
+      }
+      pos = nl + 1;
+    }
+  }
+
+  /// Evaluate rules in reverse order (last matching rule wins).
+  /// Returns: 1 = ignored (positive match), -1 = unignored (negated match), 0 = no match.
+  pub fn evaluate(self : &IgnoreRules, rel_path : &Slice<u8>, basename : &Slice<u8>, is_dir : bool) -> i32 {
+    let mut i = self.rules.len() - 1;
+    while i >= 0 {
+      let rule = self.rules.get(i);
+      if rule.dir_only && !is_dir {
+        i = i - 1;
+        continue;
+      }
+      let pat = self.pat_data.slice(rule.pat_start, rule.pat_end);
+      let mut matched = false;
+      if !rule.anchored {
+        matched = match_glob_rule(rule.kind, &pat, basename, rule.icase, false);
+      } else {
+        // Slice `rel_path` relative to `rule.base_len`.
+        let rlen = rel_path.len();
+        if rule.base_len <= rlen {
+          let mut off = rule.base_len;
+          if off < rlen && rel_path[off] == BYTE_SLASH {
+            off = off + 1;
+          }
+          let sub = rel_path.slice(off, rlen);
+          matched = match_glob_rule(rule.kind, &pat, &sub, rule.icase, true);
+        }
+      }
+      if matched {
+        return if rule.negated {
+          -1
+        } else {
+          1
+        };
+      }
+      i = i - 1;
+    }
+    return 0;
+  }
+
+  /// Evaluate CLI `--glob` / `--iglob` filters following ripgrep semantics:
+  /// - If there are positive globs, a file must match at least one positive glob unless excluded by a later `!glob`.
+  /// - If there are only negated globs (`!*.min.js`), everything matches unless excluded.
+  /// Returns: `1` = explicitly included, `-1` = explicitly excluded, `0` = no decision.
+  pub fn evaluate_cli_globs(self : &IgnoreRules, rel_path : &Slice<u8>, basename : &Slice<u8>, is_dir : bool) -> i32 {
+    return self.evaluate(rel_path, basename, is_dir);
+  }
+
+  pub fn has_positive_rule(self : &IgnoreRules) -> bool {
+    for i in 0..self.rules.len() {
+      if !self.rules.get(i).negated {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
+fn match_glob_rule(kind : i32, pat : &Slice<u8>, text : &Slice<u8>, icase : bool, path_mode : bool) -> bool {
+  if kind == GLOB_EXACT {
+    if icase {
+      return eq_ignore_ascii_case(text, pat);
+    }
+    return text.eq_bytes(pat);
+  }
+  if kind == GLOB_SUFFIX {
+    let plen = pat.len();
+    let tlen = text.len();
+    if plen > tlen {
+      return false;
+    }
+    if icase {
+      return matches_at_icase(text, tlen - plen, pat);
+    }
+    return text.ends_with(pat);
+  }
+  if kind == GLOB_PREFIX {
+    let plen = pat.len();
+    let tlen = text.len();
+    if plen > tlen {
+      return false;
+    }
+    if icase {
+      return matches_at_icase(text, 0, pat);
+    }
+    return text.starts_with(pat);
+  }
+  return glob_match_full(pat, 0, text, 0, icase, path_mode);
+}
+
+/// Full glob matcher supporting `*` (non-`/` in path mode), `**`, `?`, `[abc]`/`[!a-z]`, `{a,b}`, and `\`.
+pub fn glob_match_full(pat : &Slice<u8>, p_in : i32, text : &Slice<u8>, t_in : i32, icase : bool, path_mode : bool) -> bool {
+  let pn = pat.len();
+  let tn = text.len();
+  let mut p = p_in;
+  let mut t = t_in;
+  let mut star_p = -1;
+  let mut star_t = -1;
+  let mut star_cross_slash = false;
+
+  while t < tn {
+    if p < pn {
+      let pb = pat[p];
+      if pb == BYTE_STAR {
+        // Check for `**`
+        if p + 1 < pn && pat[p + 1] == BYTE_STAR {
+          let mut after = p + 2;
+          while after < pn && pat[after] == BYTE_STAR {
+            after = after + 1;
+          }
+          if after == pn {
+            return true;
+          }
+          // `**/` matches zero or more path segments.
+          if pat[after] == BYTE_SLASH {
+            let next_pat = after + 1;
+            if next_pat == pn {
+              return true;
+            }
+            if glob_match_full(pat, next_pat, text, t, icase, path_mode) {
+              return true;
+            }
+            let mut k = t;
+            while k < tn {
+              if text[k] == BYTE_SLASH {
+                if glob_match_full(pat, next_pat, text, k + 1, icase, path_mode) {
+                  return true;
+                }
+              }
+              k = k + 1;
+            }
+            return false;
+          }
+          // `**foo` matches zero or more arbitrary characters (including `/`).
+          let mut k = t;
+          while k <= tn {
+            if glob_match_full(pat, after, text, k, icase, path_mode) {
+              return true;
+            }
+            k = k + 1;
+          }
+          return false;
+        }
+        p = p + 1;
+        star_p = p;
+        star_t = t;
+        star_cross_slash = !path_mode;
+        continue;
+      }
+      if pb == BYTE_QUESTION {
+        if path_mode && text[t] == BYTE_SLASH {
+          // `?` does not match `/` in path mode
+        } else {
+          p = p + 1;
+          t = t + 1;
+          continue;
+        }
+      } else if pb == BYTE_LBRACKET {
+        let (ok, next_p) = match_glob_bracket(pat, p + 1, text[t], icase, path_mode);
+        if ok {
+          p = next_p;
+          t = t + 1;
+          continue;
+        }
+      } else if pb == BYTE_LBRACE {
+        // Handle `{alt1,alt2}` brace expansion cleanly via recursion.
+        let close = find_matching_rbrace(pat, p + 1);
+        if close > p {
+          let mut alt_start = p + 1;
+          let mut k = p + 1;
+          while k <= close {
+            if k == close || pat[k] == BYTE_COMMA {
+              let mut combined = Vec<u8>::with_capacity((k - alt_start) + (pn - close - 1));
+              let a_sl = pat.slice(alt_start, k);
+              let r_sl = pat.slice(close + 1, pn);
+              combined.extend_from_slice(&a_sl);
+              combined.extend_from_slice(&r_sl);
+              let c_sl = combined.as_slice_all();
+              if glob_match_full(&c_sl, 0, text, t, icase, path_mode) {
+                return true;
+              }
+              alt_start = k + 1;
+            }
+            k = k + 1;
+          }
+          return false;
+        }
+      } else if pb == BYTE_BACKSLASH && p + 1 < pn {
+        let lit = pat[p + 1];
+        let tb = if icase {
+          ascii_lower(text[t])
+        } else {
+          text[t]
+        };
+        let lb = if icase {
+          ascii_lower(lit)
+        } else {
+          lit
+        };
+        if tb == lb {
+          p = p + 2;
+          t = t + 1;
+          continue;
+        }
+      } else {
+        let tb = if icase {
+          ascii_lower(text[t])
+        } else {
+          text[t]
+        };
+        let lb = if icase {
+          ascii_lower(pb)
+        } else {
+          pb
+        };
+        if tb == lb {
+          p = p + 1;
+          t = t + 1;
+          continue;
+        }
+      }
+    }
+    if star_p >= 0 {
+      if !star_cross_slash && text[star_t] == BYTE_SLASH {
+        return false;
+      }
+      star_t = star_t + 1;
+      t = star_t;
+      p = star_p;
+      continue;
+    }
+    return false;
+  }
+
+  while p < pn {
+    if pat[p] == BYTE_STAR {
+      p = p + 1;
+    } else if pat[p] == BYTE_SLASH && p + 2 < pn && pat[p + 1] == BYTE_STAR && pat[p + 2] == BYTE_STAR {
+      p = p + 3;
+    } else {
+      break;
+    }
+  }
+  return p == pn;
+}
+
+fn find_matching_rbrace(pat : &Slice<u8>, start : i32) -> i32 {
+  let n = pat.len();
+  let mut i = start;
+  while i < n {
+    if pat[i] == BYTE_RBRACE {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn match_glob_bracket(pat : &Slice<u8>, start : i32, ch : u8, icase : bool, path_mode : bool) -> (bool, i32) {
+  if path_mode && ch == BYTE_SLASH {
+    return (false, start);
+  }
+  let n = pat.len();
+  let mut i = start;
+  let mut negate = false;
+  if i < n && (pat[i] == BYTE_EXCL || pat[i] == BYTE_CARET) {
+    negate = true;
+    i = i + 1;
+  }
+  let c = if icase {
+    ascii_lower(ch)
+  } else {
+    ch
+  };
+  let mut matched = false;
+  let mut first = true;
+  while i < n {
+    if pat[i] == BYTE_RBRACKET && !first {
+      let ok = if negate {
+        !matched
+      } else {
+        matched
+      };
+      return (ok, i + 1);
+    }
+    first = false;
+    let lo = if icase {
+      ascii_lower(pat[i])
+    } else {
+      pat[i]
+    };
+    if i + 2 < n && pat[i + 1] == BYTE_DASH && pat[i + 2] != BYTE_RBRACKET {
+      let hi = if icase {
+        ascii_lower(pat[i + 2])
+      } else {
+        pat[i + 2]
+      };
+      if c >= lo && c <= hi {
+        matched = true;
+      }
+      i = i + 3;
+    } else {
+      if c == lo {
+        matched = true;
+      }
+      i = i + 1;
+    }
+  }
+  return (false, start);
+}
+
+/// Add ripgrep built-in `-t` / `-T` file type globs into `rules`.
+/// Returns true if the type name is recognized.
+pub fn add_builtin_type_globs(rules : &mut IgnoreRules, type_name : &Slice<u8>, negate : bool) -> bool {
+  let mut exts = Vec<String>::new();
+  if slice_eq_lit(type_name, String::from_literal("rust")) || slice_eq_lit(type_name, String::from_literal("rs")) {
+    exts.push(String::from_literal("*.rs"));
+  } else if slice_eq_lit(type_name, String::from_literal("vx")) {
+    exts.push(String::from_literal("*.vx"));
+  } else if slice_eq_lit(type_name, String::from_literal("c")) {
+    exts.push(String::from_literal("*.c"));
+    exts.push(String::from_literal("*.h"));
+  } else if slice_eq_lit(type_name, String::from_literal("cpp")) || slice_eq_lit(type_name, String::from_literal("cxx")) {
+    exts.push(String::from_literal("*.cpp"));
+    exts.push(String::from_literal("*.cc"));
+    exts.push(String::from_literal("*.cxx"));
+    exts.push(String::from_literal("*.hpp"));
+    exts.push(String::from_literal("*.hh"));
+    exts.push(String::from_literal("*.hxx"));
+    exts.push(String::from_literal("*.h"));
+  } else if slice_eq_lit(type_name, String::from_literal("py")) || slice_eq_lit(type_name, String::from_literal("python")) {
+    exts.push(String::from_literal("*.py"));
+    exts.push(String::from_literal("*.pyi"));
+  } else if slice_eq_lit(type_name, String::from_literal("js")) {
+    exts.push(String::from_literal("*.js"));
+    exts.push(String::from_literal("*.jsx"));
+    exts.push(String::from_literal("*.mjs"));
+    exts.push(String::from_literal("*.cjs"));
+  } else if slice_eq_lit(type_name, String::from_literal("ts")) {
+    exts.push(String::from_literal("*.ts"));
+    exts.push(String::from_literal("*.tsx"));
+    exts.push(String::from_literal("*.mts"));
+    exts.push(String::from_literal("*.cts"));
+  } else if slice_eq_lit(type_name, String::from_literal("go")) {
+    exts.push(String::from_literal("*.go"));
+  } else if slice_eq_lit(type_name, String::from_literal("java")) {
+    exts.push(String::from_literal("*.java"));
+  } else if slice_eq_lit(type_name, String::from_literal("md")) || slice_eq_lit(type_name, String::from_literal("markdown")) {
+    exts.push(String::from_literal("*.md"));
+    exts.push(String::from_literal("*.markdown"));
+  } else if slice_eq_lit(type_name, String::from_literal("json")) {
+    exts.push(String::from_literal("*.json"));
+  } else if slice_eq_lit(type_name, String::from_literal("toml")) {
+    exts.push(String::from_literal("*.toml"));
+  } else if slice_eq_lit(type_name, String::from_literal("yaml")) || slice_eq_lit(type_name, String::from_literal("yml")) {
+    exts.push(String::from_literal("*.yaml"));
+    exts.push(String::from_literal("*.yml"));
+  } else if slice_eq_lit(type_name, String::from_literal("sh")) {
+    exts.push(String::from_literal("*.sh"));
+    exts.push(String::from_literal("*.bash"));
+    exts.push(String::from_literal("*.zsh"));
+  } else if slice_eq_lit(type_name, String::from_literal("txt")) {
+    exts.push(String::from_literal("*.txt"));
+  } else if slice_eq_lit(type_name, String::from_literal("html")) {
+    exts.push(String::from_literal("*.html"));
+    exts.push(String::from_literal("*.htm"));
+  } else if slice_eq_lit(type_name, String::from_literal("css")) {
+    exts.push(String::from_literal("*.css"));
+  } else if slice_eq_lit(type_name, String::from_literal("xml")) {
+    exts.push(String::from_literal("*.xml"));
+  } else if slice_eq_lit(type_name, String::from_literal("sql")) {
+    exts.push(String::from_literal("*.sql"));
+  } else if slice_eq_lit(type_name, String::from_literal("zig")) {
+    exts.push(String::from_literal("*.zig"));
+  } else if slice_eq_lit(type_name, String::from_literal("mlir")) {
+    exts.push(String::from_literal("*.mlir"));
+    exts.push(String::from_literal("*.mlr"));
+  } else if slice_eq_lit(type_name, String::from_literal("lean")) {
+    exts.push(String::from_literal("*.lean"));
+  } else {
+    return false;
+  }
+
+  for i in 0..exts.len() {
+    let mut pat = Vec<u8>::new();
+    if negate {
+      pat.push(BYTE_EXCL);
+    }
+    let eb = exts.get_ref(i).to_bytes();
+    let e_sl = eb.as_slice_all();
+    pat.extend_from_slice(&e_sl);
+    let p_sl = pat.as_slice_all();
+    rules.add_pattern(&p_sl, 0, false, true);
+  }
+  return true;
+}
+
+pub fn slice_eq_lit(s : &Slice<u8>, lit : String) -> bool {
+  let b = lit.to_bytes();
+  let b_sl = b.as_slice_all();
+  return s.eq_bytes(&b_sl);
+}

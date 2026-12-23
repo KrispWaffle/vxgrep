@@ -1,0 +1,78 @@
+
+=== crates_unseen_j12 (10/10 wins, geomean 1.32x, range 1.07x..2.19x) ===
+  lit_rare          vx=  14.05ms ( 11.08- 21.45)  rg=  17.95ms ( 14.98- 33.28)  ratio= 1.28x  lines=0
+  lit_common        vx=  21.99ms ( 16.56- 24.80)  rg=  25.82ms ( 22.47- 33.65)  ratio= 1.17x  lines=5792
+  lit_lineno        vx=  23.39ms ( 20.36- 33.19)  rg=  34.49ms ( 24.77- 45.49)  ratio= 1.47x  lines=23475
+  icase             vx=  15.54ms ( 11.75- 22.45)  rg=  20.79ms ( 17.12- 27.63)  ratio= 1.34x  lines=5
+  teddy_4           vx=  18.60ms ( 14.30- 20.31)  rg=  23.03ms ( 18.88- 34.52)  ratio= 1.24x  lines=705
+  teddy_8           vx=  19.59ms ( 16.36- 25.83)  rg=  21.03ms ( 17.77- 23.81)  ratio= 1.07x  lines=3019
+  regex_inner       vx=  16.06ms ( 14.57- 19.92)  rg=  19.59ms ( 16.42- 34.25)  ratio= 1.22x  lines=476
+  regex_ctx_class   vx=  12.76ms ( 11.09- 16.74)  rg=  27.99ms ( 20.55- 41.47)  ratio= 2.19x  lines=290
+  regex_iso_date    vx=  22.30ms ( 18.29- 28.51)  rg=  27.96ms ( 23.61- 39.07)  ratio= 1.25x  lines=3088
+  regex_pure_dfa    vx=  21.72ms ( 20.34- 28.99)  rg=  25.47ms ( 24.49- 32.85)  ratio= 1.17x  lines=125
+
+=== crates_unseen_j1 (6/6 wins, geomean 1.56x, range 1.20x..3.16x) ===
+  lit_rare          vx=  42.50ms ( 39.28- 48.99)  rg=  56.59ms ( 54.84- 75.07)  ratio= 1.33x  lines=0
+  icase             vx=  40.99ms ( 39.56- 44.60)  rg=  61.03ms ( 59.46- 67.32)  ratio= 1.49x  lines=5
+  teddy_8           vx=  52.49ms ( 49.68- 57.82)  rg=  63.22ms ( 61.95- 70.73)  ratio= 1.20x  lines=3019
+  regex_inner       vx=  42.77ms ( 40.43- 48.20)  rg=  57.59ms ( 56.22- 65.79)  ratio= 1.35x  lines=476
+  regex_ctx_class   vx=  41.40ms ( 40.18- 43.22)  rg= 130.74ms (126.29-135.38)  ratio= 3.16x  lines=290
+  regex_pure_dfa    vx= 131.59ms (130.39-133.32)  rg= 186.30ms (183.44-191.95)  ratio= 1.42x  lines=125
+
+=== vx_repo_j6 (11/11 wins, geomean 1.46x, range 1.12x..2.04x) ===
+  lit_rare          vx=   7.86ms (  6.87-  9.65)  rg=  11.56ms ( 10.47- 14.20)  ratio= 1.47x  lines=0
+  lit_matches       vx=  12.76ms (  8.52- 17.53)  rg=  18.34ms ( 12.41- 23.84)  ratio= 1.44x  lines=61
+  icase             vx=  12.17ms (  9.27- 14.68)  rg=  18.07ms ( 13.17- 22.80)  ratio= 1.48x  lines=790
+  teddy_4           vx=   9.16ms (  7.81- 12.64)  rg=  12.28ms ( 10.93- 19.02)  ratio= 1.34x  lines=525
+  teddy_8           vx=  11.40ms (  7.54- 15.84)  rg=  12.81ms ( 11.69- 23.03)  ratio= 1.12x  lines=637
+  regex_inner       vx=  10.29ms (  7.33- 14.80)  rg=  13.38ms ( 10.53- 18.38)  ratio= 1.30x  lines=36
+  regex_ctx_class   vx=   8.45ms (  7.68-  9.83)  rg=  17.26ms ( 16.09- 23.19)  ratio= 2.04x  lines=4
+  regex_iso_date    vx=   8.30ms (  7.91- 11.13)  rg=  14.17ms ( 12.99- 19.52)  ratio= 1.71x  lines=323
+  regex_pure_dfa    vx=  13.18ms ( 12.02- 16.06)  rg=  17.83ms ( 17.13- 18.19)  ratio= 1.35x  lines=238
+  count_c           vx=  14.50ms (  6.97- 18.82)  rg=  25.35ms ( 21.74- 34.85)  ratio= 1.75x  lines=3723
+  files_only        vx=  14.77ms (  7.96- 16.41)  rg=  18.87ms ( 12.42- 19.69)  ratio= 1.28x  lines=5505
+
+=== vx_repo_4x_j12 (8/8 wins, geomean 1.38x, range 1.21x..1.68x) ===
+  lit_rare          vx=  16.95ms ( 14.08- 20.96)  rg=  21.58ms ( 17.55- 29.94)  ratio= 1.27x  lines=0
+  lit_matches       vx=  21.18ms ( 19.41- 28.01)  rg=  25.58ms ( 21.00- 40.92)  ratio= 1.21x  lines=244
+  icase             vx=  21.42ms ( 17.43- 27.00)  rg=  32.90ms ( 25.73- 35.46)  ratio= 1.54x  lines=3160
+  teddy_8           vx=  22.84ms ( 15.36- 31.46)  rg=  28.83ms ( 20.77- 39.02)  ratio= 1.26x  lines=2548
+  regex_inner       vx=  20.60ms ( 15.35- 31.60)  rg=  25.96ms ( 24.10- 40.84)  ratio= 1.26x  lines=144
+  regex_ctx_class   vx=  19.30ms ( 14.19- 24.25)  rg=  31.78ms ( 25.51- 52.87)  ratio= 1.65x  lines=16
+  regex_pure_dfa    vx=  29.77ms ( 26.23- 31.01)  rg=  36.77ms ( 31.66- 40.97)  ratio= 1.24x  lines=952
+  count_c           vx=  25.56ms ( 23.14- 28.15)  rg=  43.04ms ( 29.99- 52.31)  ratio= 1.68x  lines=14892
+
+=== big_204mb_j12 (10/10 wins, geomean 3.80x, range 1.81x..23.97x) ===
+  lit_rare          vx=  12.01ms ( 11.69- 12.50)  rg=  24.53ms ( 22.53- 30.30)  ratio= 2.04x  lines=0
+  lit_rare_n        vx=  13.98ms ( 11.87- 14.83)  rg=  25.58ms ( 22.50- 29.08)  ratio= 1.83x  lines=0
+  lit_matches_n     vx=  12.20ms ( 11.39- 12.61)  rg=  34.22ms ( 33.24- 34.92)  ratio= 2.80x  lines=108
+  icase             vx=  12.00ms ( 11.44- 12.47)  rg=  36.71ms ( 33.59- 37.57)  ratio= 3.06x  lines=0
+  teddy_8           vx=  15.66ms ( 12.12- 17.67)  rg=  28.36ms ( 23.36- 29.96)  ratio= 1.81x  lines=0
+  regex_inner       vx=  12.34ms ( 11.40- 19.26)  rg=  28.36ms ( 24.55- 34.91)  ratio= 2.30x  lines=0
+  regex_ctx_class   vx=  11.87ms ( 11.75- 12.15)  rg= 284.50ms (277.08-286.60)  ratio=23.97x  lines=0
+  regex_iso_date    vx=  11.98ms ( 11.59- 12.64)  rg=  88.48ms ( 85.34- 94.32)  ratio= 7.38x  lines=0
+  regex_pure_dfa    vx=  24.25ms ( 23.34- 25.19)  rg= 280.89ms (276.74-284.94)  ratio=11.58x  lines=0
+  count_common      vx=  12.51ms ( 11.68- 14.38)  rg=  28.54ms ( 23.32- 33.01)  ratio= 2.28x  lines=1
+
+=== big_204mb_j1 (3/5 wins, geomean 1.50x, range 0.59x..9.51x) ===
+  lit_rare          vx=  30.74ms ( 24.24- 32.37)  rg=  24.35ms ( 21.51- 31.16)  ratio= 0.79x  lines=0
+  icase             vx=  30.67ms ( 23.29- 31.67)  rg=  36.45ms ( 32.36- 44.09)  ratio= 1.19x  lines=0
+  teddy_8           vx=  45.81ms ( 37.63- 50.88)  rg=  27.05ms ( 23.14- 38.50)  ratio= 0.59x  lines=0
+  regex_ctx_class   vx=  29.37ms ( 24.11- 33.37)  rg= 279.31ms (277.83-282.87)  ratio= 9.51x  lines=0
+  regex_pure_dfa    vx= 191.22ms (187.55-195.27)  rg= 278.79ms (277.03-281.60)  ratio= 1.46x  lines=0
+
+=== startup (1/2 wins, geomean 0.90x, range 0.67x..1.22x) ===
+  version_flag      vx=   5.66ms (  4.91-  5.94)  rg=   3.79ms (  3.25-  4.16)  ratio= 0.67x  lines=1
+  tiny_file_hit     vx=   6.05ms (  3.12-  6.50)  rg=   7.37ms (  6.36-  7.57)  ratio= 1.22x  lines=3
+
+=== Peak RSS ===
+  big_204mb_j12_lit_rare        vx=5280 KiB (5.16 MiB)  rg=215200 KiB (210.16 MiB)
+  big_204mb_j1_lit_rare         vx=211840 KiB (206.88 MiB)  rg=214720 KiB (209.69 MiB)
+  crates_unseen_j12_lit_rare    vx=12000 KiB (11.72 MiB)  rg=8640 KiB (8.44 MiB)
+
+=== Sizes ===
+  vx_size: 433208
+  vx_strip_size: 379536
+  vx_so_size: 1207400
+  rg_size: 31048928
+  rg_strip_size: 5386840

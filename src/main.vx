@@ -1,0 +1,128 @@
+//===- main.vx - vxgrep: ripgrep-compatible zero-unsafe search in Vx -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+import core::result;
+import core::slice;
+import core::sync::atomic;
+import std::io;
+import std::root;
+import std::string;
+import std::vec;
+import vx_grep::cli;
+import vx_grep::regex_engine;
+import vx_grep::search;
+import vx_grep::walker;
+
+fn print_help(stdout : &Stdout) -> void {
+  let msg = String::from_literal("vxgrep 0.1.0\nUsage: vxgrep [OPTIONS] PATTERN [PATH ...]\n").to_bytes();
+  let sl = msg.as_slice_all();
+  let _ = stdout.write_slice(&sl);
+}
+
+fn print_version(stdout : &Stdout) -> void {
+  let msg = String::from_literal("vxgrep 0.1.0\n").to_bytes();
+  let sl = msg.as_slice_all();
+  let _ = stdout.write_slice(&sl);
+}
+
+fn main(root : Root, args : Vec<String>) -> i32 {
+  let stdin_tty = root.stdin.is_terminal();
+  let stdout_tty = root.stdout.is_terminal();
+
+  let cfg = match parse_cli(&args, &root.files, stdin_tty, stdout_tty) {
+    Result<Config, String>::Ok(c) => {
+      c
+    }
+    Result<Config, String>::Err(err) => {
+      let mut msg = String::from_literal("vxgrep: ").to_bytes();
+      let eb = err.to_bytes();
+      let esl = eb.as_slice_all();
+      msg.extend_from_slice(&esl);
+      msg.push(10u8);
+      let msl = msg.as_slice_all();
+      let _ = root.stderr.write_slice(&msl);
+      return 2;
+    }
+  };
+
+  if cfg.show_help {
+    print_help(&root.stdout);
+    return 0;
+  }
+  if cfg.show_version {
+    print_version(&root.stdout);
+    return 0;
+  }
+
+  // In `--files` mode no regex is required; build a trivial dummy regex.
+  let mut patterns = Vec<Vec<u8>>::new();
+  if cfg.mode == MODE_FILES_ONLY {
+    patterns.push(String::from_literal("a").to_bytes());
+  } else {
+    for i in 0..cfg.patterns.len() {
+      let psl = cfg.patterns.get_ref(i).as_slice_all();
+      let mut copy = Vec<u8>::with_capacity(psl.len());
+      copy.extend_from_slice(&psl);
+      patterns.push(copy);
+    }
+  }
+
+  let re = match CompiledRegex::compile(&patterns, cfg.fixed_strings, cfg.icase, cfg.word_regexp, cfg.line_regexp) {
+    Result<CompiledRegex, String>::Ok(r) => {
+      r
+    }
+    Result<CompiledRegex, String>::Err(err) => {
+      let mut msg = String::from_literal("vxgrep: regex error: ").to_bytes();
+      let eb = err.to_bytes();
+      let esl = eb.as_slice_all();
+      msg.extend_from_slice(&esl);
+      msg.push(10u8);
+      let msl = msg.as_slice_all();
+      let _ = root.stderr.write_slice(&msl);
+      return 2;
+    }
+  };
+
+  if cfg.read_stdin {
+    let mut stdin = root.stdin;
+    let mut buf = Vec<u8>::with_capacity(65536);
+    match stdin.read_to_end(&mut buf) {
+      Result<u64, StdioError>::Ok(_n) => {}
+      Result<u64, StdioError>::Err(_e) => {
+        return 2;
+      }
+    }
+    let bsl = buf.as_slice_all();
+    let label = String::from_literal("<stdin>").to_bytes();
+    let lsl = label.as_slice_all();
+    let mut cache = RegexCache::new(&re);
+    let mut out = Vec<u8>::with_capacity(65536);
+    let stop = AtomicBool::new(false);
+    let res = search_buffer(&bsl, &lsl, &cfg, &re, &mut cache, &mut out, 1i64, 0i64, &stop);
+    if cfg.mode != MODE_NORMAL && cfg.mode != MODE_QUIET {
+      format_file_summary(&mut out, &cfg, &lsl, res);
+    }
+    if !out.is_empty() {
+      let osl = out.as_slice_all();
+      let _ = root.stdout.write_slice(&osl);
+    }
+    if res.matched_lines > 0i64 || (cfg.mode == MODE_FILES_WITHOUT_MATCH && !res.had_binary && res.matched_lines == 0i64) {
+      return 0;
+    }
+    return 1;
+  }
+
+  let wr = run_search(&cfg, &re, &root.files, &root.stdout, &root.stderr);
+  if wr.had_error {
+    return 2;
+  }
+  if wr.matched {
+    return 0;
+  }
+  return 1;
+}

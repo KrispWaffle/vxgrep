@@ -1,0 +1,1720 @@
+//===- regex_ast.vx - Pure-Vx regex parser, HIR, and literal extractor -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Parses ripgrep/Rust-regex syntax into a flat arena HIR (0 unsafe blocks),
+// extracts exact/prefix/inner literals and starting byte classes for SIMD prefiltering.
+
+import core::option;
+import core::result;
+import core::slice;
+import std::string;
+import std::vec;
+import vx_grep::bytes;
+import vx_grep::prefilter;
+
+const HIR_EMPTY : i32 = 0;
+const HIR_BYTE : i32 = 1;       // single byte `byte_val`
+const HIR_CLASS : i32 = 2;      // byte class index `class_idx` into `Hir::classes` (256-byte bitmaps)
+const HIR_CONCAT : i32 = 3;     // children `child_start..child_end` in `Hir::children`
+const HIR_ALT : i32 = 4;        // branches `child_start..child_end` in `Hir::children`
+const HIR_REPEAT : i32 = 5;     // child `child_start`, `min_rep`, `max_rep` (-1 = unbounded), `greedy`
+const HIR_ANCHOR : i32 = 6;     // `anchor_kind`: START_LINE, END_LINE, WORD_BOUND, NON_WORD_BOUND
+
+const ANCHOR_START_LINE : i32 = 1;
+const ANCHOR_END_LINE : i32 = 2;
+const ANCHOR_WORD_BOUND : i32 = 3;
+const ANCHOR_NON_WORD_BOUND : i32 = 4;
+const ANCHOR_START_TEXT : i32 = 5;
+const ANCHOR_END_TEXT : i32 = 6;
+
+struct HirNode {
+  kind : i32,
+  byte_val : u8,
+  class_idx : i32,
+  child_start : i32,
+  child_end : i32,
+  min_rep : i32,
+  max_rep : i32,
+  greedy : bool,
+  anchor_kind : i32,
+}
+
+impl Copy for HirNode {}
+
+/// Flat-arena High-level Intermediate Representation of a parsed regex.
+struct Hir {
+  nodes : Vec<HirNode>,
+  children : Vec<i32>,
+  // Packed 256-byte membership tables: class `k` lives at `k*256 .. (k+1)*256`.
+  classes : Vec<u8>,
+  root : i32,
+  has_word_bound : bool,
+  has_start_anchor : bool,
+  has_end_anchor : bool,
+  has_multiline_match : bool,
+}
+
+impl Hir {
+  pub fn new() -> Hir {
+    return Hir {
+      nodes : Vec<HirNode>::new(),
+      children : Vec<i32>::new(),
+      classes : Vec<u8>::new(),
+      root : 0,
+      has_word_bound : false,
+      has_start_anchor : false,
+      has_end_anchor : false,
+      has_multiline_match : false,
+    };
+  }
+
+  fn push_node(self : &mut Hir, node : HirNode) -> i32 {
+    let id = self.nodes.len();
+    self.nodes.push(node);
+    return id;
+  }
+
+  pub fn add_empty(self : &mut Hir) -> i32 {
+    return self.push_node(HirNode {
+      kind : HIR_EMPTY,
+      byte_val : 0u8,
+      class_idx : -1,
+      child_start : 0,
+      child_end : 0,
+      min_rep : 0,
+      max_rep : 0,
+      greedy : true,
+      anchor_kind : 0,
+    });
+  }
+
+  pub fn add_byte(self : &mut Hir, b : u8) -> i32 {
+    return self.push_node(HirNode {
+      kind : HIR_BYTE,
+      byte_val : b,
+      class_idx : -1,
+      child_start : 0,
+      child_end : 0,
+      min_rep : 0,
+      max_rep : 0,
+      greedy : true,
+      anchor_kind : 0,
+    });
+  }
+
+  pub fn add_class(self : &mut Hir, bitmap : &Vec<u8>) -> i32 {
+    // Collapse single-byte classes to `HIR_BYTE` for tighter literal extraction.
+    let mut count = 0;
+    let mut single = 0u8;
+    for i in 0..256 {
+      if bitmap.get(i) != 0u8 {
+        single = i as u8;
+        count = count + 1;
+      }
+    }
+    if count == 1 {
+      return self.add_byte(single);
+    }
+    let idx = self.classes.len() / 256;
+    let sl = bitmap.as_slice_all();
+    self.classes.extend_from_slice(&sl);
+    return self.push_node(HirNode {
+      kind : HIR_CLASS,
+      byte_val : 0u8,
+      class_idx : idx,
+      child_start : 0,
+      child_end : 0,
+      min_rep : 0,
+      max_rep : 0,
+      greedy : true,
+      anchor_kind : 0,
+    });
+  }
+
+  pub fn add_anchor(self : &mut Hir, anchor_kind : i32) -> i32 {
+    if anchor_kind == ANCHOR_WORD_BOUND || anchor_kind == ANCHOR_NON_WORD_BOUND {
+      self.has_word_bound = true;
+    } else if anchor_kind == ANCHOR_START_LINE || anchor_kind == ANCHOR_START_TEXT {
+      self.has_start_anchor = true;
+    } else if anchor_kind == ANCHOR_END_LINE || anchor_kind == ANCHOR_END_TEXT {
+      self.has_end_anchor = true;
+    }
+    return self.push_node(HirNode {
+      kind : HIR_ANCHOR,
+      byte_val : 0u8,
+      class_idx : -1,
+      child_start : 0,
+      child_end : 0,
+      min_rep : 0,
+      max_rep : 0,
+      greedy : true,
+      anchor_kind : anchor_kind,
+    });
+  }
+
+  pub fn add_concat(self : &mut Hir, items : &Vec<i32>) -> i32 {
+    let n = items.len();
+    if n == 0 {
+      return self.add_empty();
+    }
+    if n == 1 {
+      return items.get(0);
+    }
+    let start = self.children.len();
+    for i in 0..n {
+      self.children.push(items.get(i));
+    }
+    let end = self.children.len();
+    return self.push_node(HirNode {
+      kind : HIR_CONCAT,
+      byte_val : 0u8,
+      class_idx : -1,
+      child_start : start,
+      child_end : end,
+      min_rep : 0,
+      max_rep : 0,
+      greedy : true,
+      anchor_kind : 0,
+    });
+  }
+
+  pub fn add_alt(self : &mut Hir, items : &Vec<i32>) -> i32 {
+    let n = items.len();
+    if n == 0 {
+      return self.add_empty();
+    }
+    if n == 1 {
+      return items.get(0);
+    }
+    let start = self.children.len();
+    for i in 0..n {
+      self.children.push(items.get(i));
+    }
+    let end = self.children.len();
+    return self.push_node(HirNode {
+      kind : HIR_ALT,
+      byte_val : 0u8,
+      class_idx : -1,
+      child_start : start,
+      child_end : end,
+      min_rep : 0,
+      max_rep : 0,
+      greedy : true,
+      anchor_kind : 0,
+    });
+  }
+
+  pub fn add_repeat(self : &mut Hir, child : i32, min_rep : i32, max_rep : i32, greedy : bool) -> i32 {
+    return self.push_node(HirNode {
+      kind : HIR_REPEAT,
+      byte_val : 0u8,
+      class_idx : -1,
+      child_start : child,
+      child_end : child + 1,
+      min_rep : min_rep,
+      max_rep : max_rep,
+      greedy : greedy,
+      anchor_kind : 0,
+    });
+  }
+
+  pub fn class_has(self : &Hir, class_idx : i32, b : u8) -> bool {
+    return self.classes.get(class_idx * 256 + (b as i32)) != 0u8;
+  }
+}
+
+fn empty_bitmap() -> Vec<u8> {
+  let mut bm = Vec<u8>::with_capacity(256);
+  for _i in 0..256 {
+    bm.push(0u8);
+  }
+  return bm;
+}
+
+fn fill_range(bm : &mut Vec<u8>, lo : u8, hi : u8, icase : bool) -> void {
+  let mut c = lo as i32;
+  let end = hi as i32;
+  while c <= end {
+    let b = c as u8;
+    bm.set(c, 1u8);
+    if icase && is_ascii_alpha(b) {
+      bm.set(ascii_lower(b) as i32, 1u8);
+      bm.set(ascii_upper(b) as i32, 1u8);
+    }
+    c = c + 1;
+  }
+}
+
+fn fill_shorthand(bm : &mut Vec<u8>, code : u8) -> bool {
+  if code == 100u8 { // \d
+    fill_range(bm, 48u8, 57u8, false);
+    return true;
+  }
+  if code == 68u8 { // \D
+    for i in 0..256 {
+      if !is_ascii_digit(i as u8) {
+        bm.set(i, 1u8);
+      }
+    }
+    return true;
+  }
+  if code == 119u8 { // \w
+    for i in 0..256 {
+      if is_ascii_word(i as u8) {
+        bm.set(i, 1u8);
+      }
+    }
+    return true;
+  }
+  if code == 87u8 { // \W
+    for i in 0..256 {
+      if !is_ascii_word(i as u8) {
+        bm.set(i, 1u8);
+      }
+    }
+    return true;
+  }
+  if code == 115u8 { // \s
+    for i in 0..256 {
+      if is_ascii_space(i as u8) {
+        bm.set(i, 1u8);
+      }
+    }
+    return true;
+  }
+  if code == 83u8 { // \S
+    for i in 0..256 {
+      if !is_ascii_space(i as u8) {
+        bm.set(i, 1u8);
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+fn fill_posix_class(bm : &mut Vec<u8>, name : &Slice<u8>, negate : bool, icase : bool) -> bool {
+  let mut tmp = empty_bitmap();
+  let s_alnum = String::from_literal("alnum").to_bytes();
+  let s_alpha = String::from_literal("alpha").to_bytes();
+  let s_ascii = String::from_literal("ascii").to_bytes();
+  let s_blank = String::from_literal("blank").to_bytes();
+  let s_cntrl = String::from_literal("cntrl").to_bytes();
+  let s_digit = String::from_literal("digit").to_bytes();
+  let s_graph = String::from_literal("graph").to_bytes();
+  let s_lower = String::from_literal("lower").to_bytes();
+  let s_print = String::from_literal("print").to_bytes();
+  let s_punct = String::from_literal("punct").to_bytes();
+  let s_space = String::from_literal("space").to_bytes();
+  let s_upper = String::from_literal("upper").to_bytes();
+  let s_word = String::from_literal("word").to_bytes();
+  let s_xdigit = String::from_literal("xdigit").to_bytes();
+  let mut matched = false;
+  if name.eq_bytes(&s_alnum.as_slice_all()) {
+    fill_range(&mut tmp, 48u8, 57u8, false);
+    fill_range(&mut tmp, 65u8, 90u8, false);
+    fill_range(&mut tmp, 97u8, 122u8, false);
+    matched = true;
+  } else if name.eq_bytes(&s_alpha.as_slice_all()) {
+    fill_range(&mut tmp, 65u8, 90u8, false);
+    fill_range(&mut tmp, 97u8, 122u8, false);
+    matched = true;
+  } else if name.eq_bytes(&s_ascii.as_slice_all()) {
+    fill_range(&mut tmp, 0u8, 127u8, false);
+    matched = true;
+  } else if name.eq_bytes(&s_blank.as_slice_all()) {
+    tmp.set(32, 1u8);
+    tmp.set(9, 1u8);
+    matched = true;
+  } else if name.eq_bytes(&s_cntrl.as_slice_all()) {
+    fill_range(&mut tmp, 0u8, 31u8, false);
+    tmp.set(127, 1u8);
+    matched = true;
+  } else if name.eq_bytes(&s_digit.as_slice_all()) {
+    fill_range(&mut tmp, 48u8, 57u8, false);
+    matched = true;
+  } else if name.eq_bytes(&s_graph.as_slice_all()) {
+    fill_range(&mut tmp, 33u8, 126u8, false);
+    matched = true;
+  } else if name.eq_bytes(&s_lower.as_slice_all()) {
+    fill_range(&mut tmp, 97u8, 122u8, icase);
+    matched = true;
+  } else if name.eq_bytes(&s_print.as_slice_all()) {
+    fill_range(&mut tmp, 32u8, 126u8, false);
+    matched = true;
+  } else if name.eq_bytes(&s_punct.as_slice_all()) {
+    fill_range(&mut tmp, 33u8, 47u8, false);
+    fill_range(&mut tmp, 58u8, 64u8, false);
+    fill_range(&mut tmp, 91u8, 96u8, false);
+    fill_range(&mut tmp, 123u8, 126u8, false);
+    matched = true;
+  } else if name.eq_bytes(&s_space.as_slice_all()) {
+    for i in 0..256 {
+      if is_ascii_space(i as u8) {
+        tmp.set(i, 1u8);
+      }
+    }
+    matched = true;
+  } else if name.eq_bytes(&s_upper.as_slice_all()) {
+    fill_range(&mut tmp, 65u8, 90u8, icase);
+    matched = true;
+  } else if name.eq_bytes(&s_word.as_slice_all()) {
+    for i in 0..256 {
+      if is_ascii_word(i as u8) {
+        tmp.set(i, 1u8);
+      }
+    }
+    matched = true;
+  } else if name.eq_bytes(&s_xdigit.as_slice_all()) {
+    fill_range(&mut tmp, 48u8, 57u8, false);
+    fill_range(&mut tmp, 65u8, 70u8, false);
+    fill_range(&mut tmp, 97u8, 102u8, false);
+    matched = true;
+  }
+  if !matched {
+    return false;
+  }
+  for i in 0..256 {
+    let want = if negate {
+      tmp.get(i) == 0u8
+    } else {
+      tmp.get(i) != 0u8
+    };
+    if want {
+      bm.set(i, 1u8);
+    }
+  }
+  return true;
+}
+
+/// Push UTF-8 encoding of Unicode scalar `cp` into `out`.
+fn push_utf8_codepoint(out : &mut Vec<u8>, cp : i32) -> bool {
+  if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+    return false;
+  }
+  if cp <= 127 {
+    out.push(cp as u8);
+  } else if cp <= 2047 {
+    out.push((192 + (cp >> 6)) as u8);
+    out.push((128 + (cp & 63)) as u8);
+  } else if cp <= 65535 {
+    out.push((224 + (cp >> 12)) as u8);
+    out.push((128 + ((cp >> 6) & 63)) as u8);
+    out.push((128 + (cp & 63)) as u8);
+  } else {
+    out.push((240 + (cp >> 18)) as u8);
+    out.push((128 + ((cp >> 12) & 63)) as u8);
+    out.push((128 + ((cp >> 6) & 63)) as u8);
+    out.push((128 + (cp & 63)) as u8);
+  }
+  return true;
+}
+
+struct RegexParser {
+  pat : Vec<u8>,
+  pos : i32,
+  icase : bool,
+  dot_all : bool,
+  multiline : bool,
+  hir : Hir,
+  error : String,
+  has_error : bool,
+}
+
+impl RegexParser {
+  fn new(pattern : &Slice<u8>, icase : bool, dot_all : bool) -> RegexParser {
+    return RegexParser {
+      pat : clone_slice(pattern),
+      pos : 0,
+      icase : icase,
+      dot_all : dot_all,
+      multiline : true,
+      hir : Hir::new(),
+      error : String::new(),
+      has_error : false,
+    };
+  }
+
+  fn fail(self : &mut RegexParser, msg : String) -> i32 {
+    if !self.has_error {
+      self.has_error = true;
+      self.error = msg;
+    }
+    return self.hir.add_empty();
+  }
+
+  fn at_end(self : &RegexParser) -> bool {
+    return self.pos >= self.pat.len();
+  }
+
+  fn peek(self : &RegexParser) -> u8 {
+    return self.pat.get(self.pos);
+  }
+
+  fn parse_alt(self : &mut RegexParser) -> i32 {
+    let mut branches = Vec<i32>::new();
+    let first = self.parse_concat();
+    if self.has_error {
+      return first;
+    }
+    branches.push(first);
+    while !self.at_end() && self.peek() == BYTE_PIPE {
+      self.pos = self.pos + 1;
+      let next = self.parse_concat();
+      if self.has_error {
+        return next;
+      }
+      branches.push(next);
+    }
+    return self.hir.add_alt(&branches);
+  }
+
+  fn parse_concat(self : &mut RegexParser) -> i32 {
+    let mut items = Vec<i32>::new();
+    while !self.at_end() {
+      let b = self.peek();
+      if b == BYTE_PIPE || b == BYTE_RPAREN {
+        break;
+      }
+      let atom = self.parse_quantified();
+      if self.has_error {
+        return atom;
+      }
+      if self.hir.nodes.get(atom).kind != HIR_EMPTY {
+        items.push(atom);
+      }
+    }
+    return self.hir.add_concat(&items);
+  }
+
+  fn parse_quantified(self : &mut RegexParser) -> i32 {
+    let mut node = self.parse_atom();
+    if self.has_error {
+      return node;
+    }
+    // Allow chained quantifiers only when valid; consume repetition suffix.
+    loop {
+      if self.at_end() {
+        break;
+      }
+      let b = self.peek();
+      if b == BYTE_STAR {
+        self.pos = self.pos + 1;
+        let greedy = self.consume_greediness();
+        node = self.hir.add_repeat(node, 0, -1, greedy);
+      } else if b == BYTE_PLUS {
+        self.pos = self.pos + 1;
+        let greedy = self.consume_greediness();
+        node = self.hir.add_repeat(node, 1, -1, greedy);
+      } else if b == BYTE_QUESTION {
+        self.pos = self.pos + 1;
+        let greedy = self.consume_greediness();
+        node = self.hir.add_repeat(node, 0, 1, greedy);
+      } else if b == BYTE_LBRACE {
+        let saved = self.pos;
+        match self.try_parse_counted_repeat() {
+          Option<(i32, i32)>::Some(bounds) => {
+            let (lo, hi) = bounds;
+            if hi >= 0 && hi < lo {
+              return self.fail(String::from_literal("invalid repetition range: max < min"));
+            }
+            let greedy = self.consume_greediness();
+            node = self.hir.add_repeat(node, lo, hi, greedy);
+          }
+          Option<(i32, i32)>::None => {
+            self.pos = saved;
+            break;
+          }
+        }
+      } else {
+        break;
+      }
+    }
+    return node;
+  }
+
+  fn consume_greediness(self : &mut RegexParser) -> bool {
+    if !self.at_end() && self.peek() == BYTE_QUESTION {
+      self.pos = self.pos + 1;
+      return false;
+    }
+    if !self.at_end() && self.peek() == BYTE_PLUS {
+      // Possessive modifier (`++`, `*+`, `?+`, `{n,m}+`): treat as greedy for DFA matching.
+      self.pos = self.pos + 1;
+      return true;
+    }
+    return true;
+  }
+
+  fn try_parse_counted_repeat(self : &mut RegexParser) -> Option<(i32, i32)> {
+    self.pos = self.pos + 1; // skip '{'
+    let n = self.pat.len();
+    let mut lo = 0;
+    let mut has_lo = false;
+    while self.pos < n && is_ascii_digit(self.pat.get(self.pos)) {
+      has_lo = true;
+      lo = lo * 10 + ((self.pat.get(self.pos) - 48u8) as i32);
+      if lo > 10000 {
+        return Option<(i32, i32)>::None;
+      }
+      self.pos = self.pos + 1;
+    }
+    if !has_lo || self.pos >= n {
+      return Option<(i32, i32)>::None;
+    }
+    if self.pat.get(self.pos) == BYTE_RBRACE {
+      self.pos = self.pos + 1;
+      return Option<(i32, i32)>::Some((lo, lo));
+    }
+    if self.pat.get(self.pos) != BYTE_COMMA {
+      return Option<(i32, i32)>::None;
+    }
+    self.pos = self.pos + 1; // skip ','
+    if self.pos < n && self.pat.get(self.pos) == BYTE_RBRACE {
+      self.pos = self.pos + 1;
+      return Option<(i32, i32)>::Some((lo, -1));
+    }
+    let mut hi = 0;
+    let mut has_hi = false;
+    while self.pos < n && is_ascii_digit(self.pat.get(self.pos)) {
+      has_hi = true;
+      hi = hi * 10 + ((self.pat.get(self.pos) - 48u8) as i32);
+      if hi > 10000 {
+        return Option<(i32, i32)>::None;
+      }
+      self.pos = self.pos + 1;
+    }
+    if !has_hi || self.pos >= n || self.pat.get(self.pos) != BYTE_RBRACE {
+      return Option<(i32, i32)>::None;
+    }
+    self.pos = self.pos + 1;
+    return Option<(i32, i32)>::Some((lo, hi));
+  }
+
+  fn add_literal_byte(self : &mut RegexParser, b : u8) -> i32 {
+    if self.icase && is_ascii_alpha(b) {
+      let mut bm = empty_bitmap();
+      bm.set(ascii_lower(b) as i32, 1u8);
+      bm.set(ascii_upper(b) as i32, 1u8);
+      return self.hir.add_class(&bm);
+    }
+    return self.hir.add_byte(b);
+  }
+
+  fn parse_atom(self : &mut RegexParser) -> i32 {
+    let b = self.peek();
+    if b == BYTE_DOT {
+      self.pos = self.pos + 1;
+      let mut bm = empty_bitmap();
+      for i in 0..256 {
+        if self.dot_all || i != 10 {
+          bm.set(i, 1u8);
+        }
+      }
+      return self.hir.add_class(&bm);
+    }
+    if b == BYTE_CARET {
+      self.pos = self.pos + 1;
+      return self.hir.add_anchor(ANCHOR_START_LINE);
+    }
+    if b == BYTE_DOLLAR {
+      self.pos = self.pos + 1;
+      return self.hir.add_anchor(ANCHOR_END_LINE);
+    }
+    if b == BYTE_LPAREN {
+      return self.parse_group();
+    }
+    if b == BYTE_LBRACKET {
+      return self.parse_char_class();
+    }
+    if b == BYTE_BACKSLASH {
+      return self.parse_escape();
+    }
+    if b == BYTE_STAR || b == BYTE_PLUS || b == BYTE_QUESTION {
+      return self.fail(String::from_literal("repetition operator missing expression"));
+    }
+    self.pos = self.pos + 1;
+    return self.add_literal_byte(b);
+  }
+
+  fn parse_group(self : &mut RegexParser) -> i32 {
+    self.pos = self.pos + 1; // skip '('
+    let old_icase = self.icase;
+    let old_dot_all = self.dot_all;
+    let old_multiline = self.multiline;
+    if !self.at_end() && self.peek() == BYTE_QUESTION {
+      self.pos = self.pos + 1;
+      if self.at_end() {
+        return self.fail(String::from_literal("unclosed group"));
+      }
+      let next = self.peek();
+      if next == BYTE_COLON {
+        // Non-capturing group `(?:...)`
+        self.pos = self.pos + 1;
+      } else if next == 80u8 || next == BYTE_LT {
+        // Named group `(?P<name>...)` or `(?<name>...)`
+        if next == 80u8 {
+          self.pos = self.pos + 1;
+          if self.at_end() || self.peek() != BYTE_LT {
+            return self.fail(String::from_literal("invalid named group"));
+          }
+        }
+        self.pos = self.pos + 1; // skip '<'
+        while !self.at_end() && self.peek() != BYTE_GT {
+          self.pos = self.pos + 1;
+        }
+        if self.at_end() {
+          return self.fail(String::from_literal("unclosed group name"));
+        }
+        self.pos = self.pos + 1; // skip '>'
+      } else {
+        // Inline flags `(?i)`, `(?-i:...)`, `(?s)`, `(?m)`
+        let mut neg = false;
+        let mut new_icase = self.icase;
+        let mut new_dot_all = self.dot_all;
+        let mut new_multiline = self.multiline;
+        while !self.at_end() && self.peek() != BYTE_COLON && self.peek() != BYTE_RPAREN {
+          let fb = self.peek();
+          self.pos = self.pos + 1;
+          if fb == BYTE_DASH {
+            neg = true;
+          } else if fb == 105u8 { // i
+            new_icase = !neg;
+          } else if fb == 115u8 { // s
+            new_dot_all = !neg;
+          } else if fb == 109u8 { // m
+            new_multiline = !neg;
+          } else if fb == 117u8 || fb == 85u8 || fb == 120u8 || fb == 82u8 {
+            // Accept common Rust-regex flags (u, U, x, R) gracefully.
+          } else {
+            return self.fail(String::from_literal("unsupported inline regex flag"));
+          }
+        }
+        if self.at_end() {
+          return self.fail(String::from_literal("unclosed inline flag group"));
+        }
+        if self.peek() == BYTE_RPAREN {
+          // Flag directive applies to remainder of enclosing group: `(?i)abc`
+          self.pos = self.pos + 1;
+          self.icase = new_icase;
+          self.dot_all = new_dot_all;
+          self.multiline = new_multiline;
+          return self.hir.add_empty();
+        }
+        // Scoped flag group `(?i:...)`
+        self.pos = self.pos + 1; // skip ':'
+        self.icase = new_icase;
+        self.dot_all = new_dot_all;
+        self.multiline = new_multiline;
+      }
+    }
+    let inner = self.parse_alt();
+    self.icase = old_icase;
+    self.dot_all = old_dot_all;
+    self.multiline = old_multiline;
+    if self.has_error {
+      return inner;
+    }
+    if self.at_end() || self.peek() != BYTE_RPAREN {
+      return self.fail(String::from_literal("unclosed '(' group"));
+    }
+    self.pos = self.pos + 1;
+    return inner;
+  }
+
+  fn parse_escape_byte(self : &mut RegexParser) -> Option<u8> {
+    if self.at_end() {
+      let _ = self.fail(String::from_literal("trailing backslash"));
+      return Option<u8>::None;
+    }
+    let b = self.peek();
+    self.pos = self.pos + 1;
+    if b == 110u8 {
+      return Option<u8>::Some(10u8);
+    } // \n
+    if b == 114u8 {
+      return Option<u8>::Some(13u8);
+    } // \r
+    if b == 116u8 {
+      return Option<u8>::Some(9u8);
+    }  // \t
+    if b == 102u8 {
+      return Option<u8>::Some(12u8);
+    } // \f
+    if b == 118u8 {
+      return Option<u8>::Some(11u8);
+    } // \v
+    if b == 97u8 {
+      return Option<u8>::Some(7u8);
+    }   // \a
+    if b == 48u8 {
+      return Option<u8>::Some(0u8);
+    }   // \0
+    if b == 120u8 { // \xHH
+      if self.pos + 2 <= self.pat.len() {
+        let h1 = hex_value(self.pat.get(self.pos));
+        let h2 = hex_value(self.pat.get(self.pos + 1));
+        if h1 >= 0 && h2 >= 0 {
+          self.pos = self.pos + 2;
+          return Option<u8>::Some(((h1 << 4) | h2) as u8);
+        }
+      }
+      let _ = self.fail(String::from_literal("invalid \\x hex escape"));
+      return Option<u8>::None;
+    }
+    return Option<u8>::Some(b);
+  }
+
+  fn parse_escape(self : &mut RegexParser) -> i32 {
+    self.pos = self.pos + 1; // skip '\'
+    if self.at_end() {
+      return self.fail(String::from_literal("trailing backslash"));
+    }
+    let b = self.peek();
+    if b == 98u8 { // \b
+      self.pos = self.pos + 1;
+      return self.hir.add_anchor(ANCHOR_WORD_BOUND);
+    }
+    if b == 66u8 { // \B
+      self.pos = self.pos + 1;
+      return self.hir.add_anchor(ANCHOR_NON_WORD_BOUND);
+    }
+    if b == 65u8 { // \A
+      self.pos = self.pos + 1;
+      return self.hir.add_anchor(ANCHOR_START_TEXT);
+    }
+    if b == 122u8 || b == 90u8 { // \z / \Z
+      self.pos = self.pos + 1;
+      return self.hir.add_anchor(ANCHOR_END_TEXT);
+    }
+    if b == 100u8 || b == 68u8 || b == 119u8 || b == 87u8 || b == 115u8 || b == 83u8 {
+      self.pos = self.pos + 1;
+      let mut bm = empty_bitmap();
+      let _ = fill_shorthand(&mut bm, b);
+      return self.hir.add_class(&bm);
+    }
+    if b == 117u8 && self.pos + 1 < self.pat.len() && self.pat.get(self.pos + 1) == BYTE_LBRACE {
+      // \u{HEX}
+      self.pos = self.pos + 2;
+      let mut cp = 0;
+      let mut digits = 0;
+      while !self.at_end() && self.peek() != BYTE_RBRACE {
+        let hv = hex_value(self.peek());
+        if hv < 0 {
+          return self.fail(String::from_literal("invalid \\u{...} escape"));
+        }
+        cp = (cp << 4) | hv;
+        digits = digits + 1;
+        self.pos = self.pos + 1;
+      }
+      if digits == 0 || self.at_end() {
+        return self.fail(String::from_literal("unclosed \\u{...} escape"));
+      }
+      self.pos = self.pos + 1; // skip '}'
+      let mut utf8 = Vec<u8>::new();
+      if !push_utf8_codepoint(&mut utf8, cp) {
+        return self.fail(String::from_literal("invalid Unicode scalar in \\u{...}"));
+      }
+      let mut items = Vec<i32>::new();
+      for i in 0..utf8.len() {
+        items.push(self.add_literal_byte(utf8.get(i)));
+      }
+      return self.hir.add_concat(&items);
+    }
+    match self.parse_escape_byte() {
+      Option<u8>::Some(val) => {
+        return self.add_literal_byte(val);
+      }
+      Option<u8>::None => {
+        return self.hir.add_empty();
+      }
+    }
+  }
+
+  fn parse_char_class(self : &mut RegexParser) -> i32 {
+    self.pos = self.pos + 1; // skip '['
+    let mut negate = false;
+    if !self.at_end() && self.peek() == BYTE_CARET {
+      negate = true;
+      self.pos = self.pos + 1;
+    }
+    let mut bm = empty_bitmap();
+    let mut first = true;
+    while !self.at_end() {
+      let b = self.peek();
+      if b == BYTE_RBRACKET && !first {
+        self.pos = self.pos + 1;
+        if negate {
+          for i in 0..256 {
+            bm.set(i, if bm.get(i) == 0u8 {
+              1u8
+            } else {
+              0u8
+            });
+          }
+        }
+        return self.hir.add_class(&bm);
+      }
+      first = false;
+      // POSIX class `[:alpha:]` or `[:^alpha:]`
+      if b == BYTE_LBRACKET && self.pos + 1 < self.pat.len() && self.pat.get(self.pos + 1) == BYTE_COLON {
+        let mut p = self.pos + 2;
+        let mut pneg = false;
+        if p < self.pat.len() && self.pat.get(p) == BYTE_CARET {
+          pneg = true;
+          p = p + 1;
+        }
+        let name_start = p;
+        while p + 1 < self.pat.len() && !(self.pat.get(p) == BYTE_COLON && self.pat.get(p + 1) == BYTE_RBRACKET) {
+          p = p + 1;
+        }
+        if p + 1 < self.pat.len() {
+          let name_sl = self.pat.slice(name_start, p);
+          if fill_posix_class(&mut bm, &name_sl, pneg, self.icase) {
+            self.pos = p + 2;
+            continue;
+          }
+        }
+      }
+      // Escape inside class
+      let mut item_byte = 0u8;
+      let mut is_single = true;
+      if b == BYTE_BACKSLASH {
+        self.pos = self.pos + 1;
+        if self.at_end() {
+          return self.fail(String::from_literal("unclosed character class"));
+        }
+        let esc = self.peek();
+        if fill_shorthand(&mut bm, esc) {
+          self.pos = self.pos + 1;
+          is_single = false;
+        } else {
+          match self.parse_escape_byte() {
+            Option<u8>::Some(v) => {
+              item_byte = v;
+            }
+            Option<u8>::None => {
+              return self.hir.add_empty();
+            }
+          }
+        }
+      } else {
+        item_byte = b;
+        self.pos = self.pos + 1;
+      }
+      if !is_single {
+        continue;
+      }
+      // Check for range `a-z`
+      if self.pos + 1 < self.pat.len() && self.peek() == BYTE_DASH && self.pat.get(self.pos + 1) != BYTE_RBRACKET {
+        self.pos = self.pos + 1; // skip '-'
+        let mut end_byte = 0u8;
+        if self.peek() == BYTE_BACKSLASH {
+          self.pos = self.pos + 1;
+          match self.parse_escape_byte() {
+            Option<u8>::Some(v) => {
+              end_byte = v;
+            }
+            Option<u8>::None => {
+              return self.hir.add_empty();
+            }
+          }
+        } else {
+          end_byte = self.peek();
+          self.pos = self.pos + 1;
+        }
+        if end_byte < item_byte {
+          return self.fail(String::from_literal("invalid character class range"));
+        }
+        fill_range(&mut bm, item_byte, end_byte, self.icase);
+      } else {
+        fill_range(&mut bm, item_byte, item_byte, self.icase);
+      }
+    }
+    return self.fail(String::from_literal("unclosed '[' character class"));
+  }
+}
+
+/// Parse one or more patterns into a unified `Hir`, respecting `-F` (`fixed`), `-i` (`icase`),
+/// `-w` (`word`), and `-x` (`line`).
+pub fn parse_patterns(
+  patterns : &Vec<Vec<u8>>,
+  fixed : bool,
+  icase : bool,
+  word : bool,
+  line : bool
+) -> Result<Hir, String> {
+  if patterns.is_empty() {
+    return Result<Hir, String>::Err(String::from_literal("no pattern provided"));
+  }
+  let mut combined_hir = Hir::new();
+  let mut branches = Vec<i32>::new();
+  if fixed {
+    for p in 0..patterns.len() {
+      let pat = patterns.get_ref(p);
+      let mut items = Vec<i32>::new();
+      for i in 0..pat.len() {
+        let b = pat.get(i);
+        if icase && is_ascii_alpha(b) {
+          let mut bm = empty_bitmap();
+          bm.set(ascii_lower(b) as i32, 1u8);
+          bm.set(ascii_upper(b) as i32, 1u8);
+          items.push(combined_hir.add_class(&bm));
+        } else {
+          items.push(combined_hir.add_byte(b));
+        }
+      }
+      branches.push(combined_hir.add_concat(&items));
+    }
+    combined_hir.root = combined_hir.add_alt(&branches);
+  } else {
+    // Combine multiple `-e` patterns into one alternation string `(?:p1)|(?:p2)` when > 1,
+    // or parse directly when 1.
+    let mut full_pat = Vec<u8>::new();
+    if patterns.len() == 1 {
+      let p0 = patterns.get_ref(0).as_slice_all();
+      full_pat.extend_from_slice(&p0);
+    } else {
+      for p in 0..patterns.len() {
+        if p > 0 {
+          full_pat.push(BYTE_PIPE);
+        }
+        full_pat.push(BYTE_LPAREN);
+        full_pat.push(BYTE_QUESTION);
+        full_pat.push(BYTE_COLON);
+        let pi = patterns.get_ref(p).as_slice_all();
+        full_pat.extend_from_slice(&pi);
+        full_pat.push(BYTE_RPAREN);
+      }
+    }
+    let fp_sl = full_pat.as_slice_all();
+    let mut parser = RegexParser::new(&fp_sl, icase, false);
+    let root = parser.parse_alt();
+    if parser.has_error {
+      return Result<Hir, String>::Err(parser.error);
+    }
+    if !parser.at_end() {
+      return Result<Hir, String>::Err(String::from_literal("unexpected ')' in regex"));
+    }
+    parser.hir.root = root;
+    combined_hir = parser.hir;
+  }
+
+  // Apply `-w` (`\b(?:root)\b`) and `-x` (`^(?:root)$`).
+  if word {
+    let mut witems = Vec<i32>::with_capacity(3);
+    witems.push(combined_hir.add_anchor(ANCHOR_WORD_BOUND));
+    witems.push(combined_hir.root);
+    witems.push(combined_hir.add_anchor(ANCHOR_WORD_BOUND));
+    combined_hir.root = combined_hir.add_concat(&witems);
+  }
+  if line {
+    let mut litems = Vec<i32>::with_capacity(3);
+    litems.push(combined_hir.add_anchor(ANCHOR_START_LINE));
+    litems.push(combined_hir.root);
+    litems.push(combined_hir.add_anchor(ANCHOR_END_LINE));
+    combined_hir.root = combined_hir.add_concat(&litems);
+  }
+  return Result<Hir, String>::Ok(combined_hir);
+}
+
+//===----------------------------------------------------------------------===//
+// Literal & Prefilter Extraction from HIR
+//===----------------------------------------------------------------------===//
+
+/// Check if a class node represents a single ASCII letter in both cases (`[aA]`).
+/// Returns the lowercase letter, or 0 if not a single case-folded ASCII letter.
+fn single_icase_letter(hir : &Hir, class_idx : i32) -> u8 {
+  let base = class_idx * 256;
+  let mut count = 0;
+  let mut b0 = 0u8;
+  let mut b1 = 0u8;
+  for i in 0..256 {
+    if hir.classes.get(base + i) != 0u8 {
+      if count == 0 {
+        b0 = i as u8;
+      } else if count == 1 {
+        b1 = i as u8;
+      }
+      count = count + 1;
+      if count > 2 {
+        return 0u8;
+      }
+    }
+  }
+  if count == 2 && is_ascii_alpha(b0) && is_ascii_alpha(b1) && ascii_lower(b0) == ascii_lower(b1) {
+    return ascii_lower(b0);
+  }
+  return 0u8;
+}
+
+/// Extract a literal sequence (exact or ASCII-icase) from a subtree if it is purely literal.
+/// Returns `(ok, icase_used, bytes)`.
+fn extract_pure_literal(hir : &Hir, id : i32, out : &mut Vec<u8>, used_icase : &mut bool) -> bool {
+  let node = hir.nodes.get(id);
+  if node.kind == HIR_EMPTY {
+    return true;
+  }
+  if node.kind == HIR_BYTE {
+    out.push(node.byte_val);
+    return true;
+  }
+  if node.kind == HIR_CLASS {
+    let lc = single_icase_letter(hir, node.class_idx);
+    if lc != 0u8 {
+      *used_icase = true;
+      out.push(lc);
+      return true;
+    }
+    return false;
+  }
+  if node.kind == HIR_CONCAT {
+    let mut i = node.child_start;
+    while i < node.child_end {
+      if !extract_pure_literal(hir, hir.children.get(i), out, used_icase) {
+        return false;
+      }
+      i = i + 1;
+    }
+    return true;
+  }
+  return false;
+}
+
+/// Check if an HIR node is an exact literal with optional `^`, `$`, or `\b` anchors only.
+struct LiteralFastInfo {
+  is_literal : bool,
+  icase : bool,
+  start_anchored : bool,
+  end_anchored : bool,
+  word_bounded : bool,
+  lits : Vec<Vec<u8>>,
+}
+
+/// Try to extract exact single literal or alternation of literals (up to 64),
+/// optionally wrapped in `^`, `$`, or `\b...\b`.
+pub fn analyze_exact_literals(hir : &Hir) -> LiteralFastInfo {
+  let mut info = LiteralFastInfo {
+    is_literal : false,
+    icase : false,
+    start_anchored : false,
+    end_anchored : false,
+    word_bounded : false,
+    lits : Vec<Vec<u8>>::new(),
+  };
+  let mut cur = hir.root;
+  // Unwrap outer `^...$` or `\b...\b` concat layers cleanly.
+  loop {
+    let n = hir.nodes.get(cur);
+    if n.kind != HIR_CONCAT {
+      break;
+    }
+    let len = n.child_end - n.child_start;
+    if len < 2 {
+      break;
+    }
+    let first = hir.nodes.get(hir.children.get(n.child_start));
+    let last = hir.nodes.get(hir.children.get(n.child_end - 1));
+    if len == 3 && first.kind == HIR_ANCHOR && last.kind == HIR_ANCHOR {
+      if first.anchor_kind == ANCHOR_START_LINE && last.anchor_kind == ANCHOR_END_LINE {
+        info.start_anchored = true;
+        info.end_anchored = true;
+        cur = hir.children.get(n.child_start + 1);
+        continue;
+      }
+      if first.anchor_kind == ANCHOR_WORD_BOUND && last.anchor_kind == ANCHOR_WORD_BOUND {
+        info.word_bounded = true;
+        cur = hir.children.get(n.child_start + 1);
+        continue;
+      }
+    }
+    if len >= 2 && first.kind == HIR_ANCHOR && first.anchor_kind == ANCHOR_START_LINE {
+      // Check if remaining children are pure literal (e.g. `^fn main`).
+      let mut lit = Vec<u8>::new();
+      let mut ic = false;
+      let mut ok = true;
+      let mut idx = n.child_start + 1;
+      while idx < n.child_end {
+        let ch = hir.children.get(idx);
+        let chn = hir.nodes.get(ch);
+        if idx == n.child_end - 1 && chn.kind == HIR_ANCHOR && chn.anchor_kind == ANCHOR_END_LINE {
+          info.end_anchored = true;
+        } else if !extract_pure_literal(hir, ch, &mut lit, &mut ic) {
+          ok = false;
+          break;
+        }
+        idx = idx + 1;
+      }
+      if ok && !lit.is_empty() && !has_mixed_case_conflict(hir, cur, ic) {
+        info.start_anchored = true;
+        info.icase = ic;
+        info.is_literal = true;
+        info.lits.push(lit);
+        return info;
+      }
+      break;
+    }
+    if len >= 2 && last.kind == HIR_ANCHOR && last.anchor_kind == ANCHOR_END_LINE {
+      let mut lit = Vec<u8>::new();
+      let mut ic = false;
+      let mut ok = true;
+      let mut idx = n.child_start;
+      while idx < n.child_end - 1 {
+        if !extract_pure_literal(hir, hir.children.get(idx), &mut lit, &mut ic) {
+          ok = false;
+          break;
+        }
+        idx = idx + 1;
+      }
+      if ok && !lit.is_empty() && !has_mixed_case_conflict(hir, cur, ic) {
+        info.end_anchored = true;
+        info.icase = ic;
+        info.is_literal = true;
+        info.lits.push(lit);
+        return info;
+      }
+      break;
+    }
+    break;
+  }
+
+  let root_node = hir.nodes.get(cur);
+  if root_node.kind == HIR_ALT {
+    let branch_count = root_node.child_end - root_node.child_start;
+    if branch_count >= 1 && branch_count <= 64 {
+      let mut all_ok = true;
+      let mut any_ic = false;
+      let mut any_case_sensitive_alpha = false;
+      let mut lits = Vec<Vec<u8>>::new();
+      let mut bi = root_node.child_start;
+      while bi < root_node.child_end {
+        let mut lit = Vec<u8>::new();
+        let mut ic = false;
+        let bid = hir.children.get(bi);
+        if !extract_pure_literal(hir, bid, &mut lit, &mut ic) || lit.is_empty() {
+          all_ok = false;
+          break;
+        }
+        if has_case_sensitive_alpha(hir, bid) {
+          any_case_sensitive_alpha = true;
+        }
+        if ic {
+          any_ic = true;
+        }
+        lits.push(lit);
+        bi = bi + 1;
+      }
+      // Only treat as uniform icase if there isn't a mix of case-sensitive and case-insensitive letters.
+      if all_ok && !(any_ic && any_case_sensitive_alpha) {
+        info.is_literal = true;
+        info.icase = any_ic;
+        info.lits = lits;
+        return info;
+      }
+    }
+  } else {
+    let mut lit = Vec<u8>::new();
+    let mut ic = false;
+    if extract_pure_literal(hir, cur, &mut lit, &mut ic) && !lit.is_empty() {
+      if !(ic && has_case_sensitive_alpha(hir, cur)) {
+        info.is_literal = true;
+        info.icase = ic;
+        info.lits.push(lit);
+        return info;
+      }
+    }
+  }
+  return info;
+}
+
+/// True when `id` contains an `HIR_BYTE` that is an ASCII letter (meaning case-sensitive).
+fn has_case_sensitive_alpha(hir : &Hir, id : i32) -> bool {
+  let n = hir.nodes.get(id);
+  if n.kind == HIR_BYTE {
+    return is_ascii_alpha(n.byte_val);
+  }
+  if n.kind == HIR_CONCAT || n.kind == HIR_ALT {
+    let mut i = n.child_start;
+    while i < n.child_end {
+      if has_case_sensitive_alpha(hir, hir.children.get(i)) {
+        return true;
+      }
+      i = i + 1;
+    }
+  }
+  return false;
+}
+
+fn has_mixed_case_conflict(hir : &Hir, id : i32, ic : bool) -> bool {
+  return ic && has_case_sensitive_alpha(hir, id);
+}
+
+/// Extract a required literal prefix from `id` (stops at first non-literal node).
+fn extract_prefix_literal(hir : &Hir, id : i32, out : &mut Vec<u8>, used_icase : &mut bool, used_cs_alpha : &mut bool) -> void {
+  let n = hir.nodes.get(id);
+  if n.kind == HIR_BYTE {
+    if is_ascii_alpha(n.byte_val) {
+      *used_cs_alpha = true;
+    }
+    out.push(n.byte_val);
+    return;
+  }
+  if n.kind == HIR_CLASS {
+    let lc = single_icase_letter(hir, n.class_idx);
+    if lc != 0u8 {
+      *used_icase = true;
+      out.push(lc);
+    }
+    return;
+  }
+  if n.kind == HIR_CONCAT {
+    let mut i = n.child_start;
+    while i < n.child_end {
+      let cid = hir.children.get(i);
+      let cn = hir.nodes.get(cid);
+      if cn.kind == HIR_ANCHOR || cn.kind == HIR_EMPTY {
+        if out.is_empty() {
+          i = i + 1;
+          continue;
+        }
+        break;
+      }
+      let prev_len = out.len();
+      let mut sub_ic = *used_icase;
+      let mut sub_cs = *used_cs_alpha;
+      if extract_pure_literal(hir, cid, out, &mut sub_ic) {
+        if has_case_sensitive_alpha(hir, cid) {
+          sub_cs = true;
+        }
+        *used_icase = sub_ic;
+        *used_cs_alpha = sub_cs;
+        i = i + 1;
+      } else {
+        out.truncate(prev_len);
+        extract_prefix_literal(hir, cid, out, used_icase, used_cs_alpha);
+        break;
+      }
+    }
+  }
+}
+
+/// Score a literal by length and byte rarity (higher = better prefilter).
+fn literal_score(lit : &Vec<u8>) -> i32 {
+  let n = lit.len();
+  if n == 0 {
+    return 0;
+  }
+  let mut min_rank = 255;
+  for i in 0..n {
+    let r = byte_frequency_rank(lit.get(i));
+    if r < min_rank {
+      min_rank = r;
+    }
+  }
+  let mut len_bonus = n * 40;
+  if len_bonus > 240 {
+    len_bonus = 240;
+  }
+  return len_bonus + (255 - min_rank);
+}
+
+/// Find the best (highest-scoring) required literal anywhere inside a concatenation/sequence.
+/// This powers inner-literal SIMD prefiltering for patterns like `.*ERROR.*` or `\w+_handler`.
+fn extract_best_inner_literal(hir : &Hir, id : i32, best : &mut Vec<u8>, best_icase : &mut bool, best_score : &mut i32) -> void {
+  let n = hir.nodes.get(id);
+  if n.kind == HIR_CONCAT {
+    let mut run = Vec<u8>::new();
+    let mut run_ic = false;
+    let mut run_cs = false;
+    let mut i = n.child_start;
+    while i < n.child_end {
+      let cid = hir.children.get(i);
+      let cn = hir.nodes.get(cid);
+      let mut pushed = false;
+      if cn.kind == HIR_BYTE {
+        let is_cs = is_ascii_alpha(cn.byte_val);
+        if !(run_ic && is_cs) {
+          if is_cs {
+            run_cs = true;
+          }
+          run.push(cn.byte_val);
+          pushed = true;
+        }
+      } else if cn.kind == HIR_CLASS {
+        let lc = single_icase_letter(hir, cn.class_idx);
+        if lc != 0u8 && !run_cs {
+          run_ic = true;
+          run.push(lc);
+          pushed = true;
+        }
+      }
+      if !pushed {
+        if run.len() >= 2 {
+          let sc = literal_score(&run);
+          if sc > *best_score {
+            *best_score = sc;
+            *best = clone_vec_u8(&run);
+            *best_icase = run_ic;
+          }
+        }
+        run.clear();
+        run_ic = false;
+        run_cs = false;
+        // Recurse into required sub-nodes (not optional repeats or alternations).
+        if cn.kind == HIR_CONCAT {
+          extract_best_inner_literal(hir, cid, best, best_icase, best_score);
+        } else if cn.kind == HIR_REPEAT && cn.min_rep >= 1 {
+          extract_best_inner_literal(hir, cn.child_start, best, best_icase, best_score);
+        }
+      }
+      i = i + 1;
+    }
+    if run.len() >= 2 {
+      let sc = literal_score(&run);
+      if sc > *best_score {
+        *best_score = sc;
+        *best = clone_vec_u8(&run);
+        *best_icase = run_ic;
+      }
+    }
+  } else if n.kind == HIR_REPEAT && n.min_rep >= 1 {
+    extract_best_inner_literal(hir, n.child_start, best, best_icase, best_score);
+  }
+}
+
+/// Compute the 256-byte set of bytes that can start a match of `id`.
+/// Returns true if `id` can match the empty string (nullable).
+pub fn compute_start_bytes(hir : &Hir, id : i32, out : &mut Vec<u8>) -> bool {
+  let n = hir.nodes.get(id);
+  if n.kind == HIR_EMPTY || n.kind == HIR_ANCHOR {
+    return true;
+  }
+  if n.kind == HIR_BYTE {
+    out.set(n.byte_val as i32, 1u8);
+    return false;
+  }
+  if n.kind == HIR_CLASS {
+    let base = n.class_idx * 256;
+    for i in 0..256 {
+      if hir.classes.get(base + i) != 0u8 {
+        out.set(i, 1u8);
+      }
+    }
+    return false;
+  }
+  if n.kind == HIR_CONCAT {
+    let mut i = n.child_start;
+    while i < n.child_end {
+      if !compute_start_bytes(hir, hir.children.get(i), out) {
+        return false;
+      }
+      i = i + 1;
+    }
+    return true;
+  }
+  if n.kind == HIR_ALT {
+    let mut nullable = false;
+    let mut i = n.child_start;
+    while i < n.child_end {
+      if compute_start_bytes(hir, hir.children.get(i), out) {
+        nullable = true;
+      }
+      i = i + 1;
+    }
+    return nullable;
+  }
+  if n.kind == HIR_REPEAT {
+    let child_null = compute_start_bytes(hir, n.child_start, out);
+    return n.min_rep == 0 || child_null;
+  }
+  return true;
+}
+
+/// Compute the 256-byte set of bytes that can end a match of `id`.
+/// Returns true if `id` can match the empty string (nullable).
+pub fn compute_last_bytes(hir : &Hir, id : i32, out : &mut Vec<u8>) -> bool {
+  let n = hir.nodes.get(id);
+  if n.kind == HIR_EMPTY || n.kind == HIR_ANCHOR {
+    return true;
+  }
+  if n.kind == HIR_BYTE {
+    out.set(n.byte_val as i32, 1u8);
+    return false;
+  }
+  if n.kind == HIR_CLASS {
+    let base = n.class_idx * 256;
+    for i in 0..256 {
+      if hir.classes.get(base + i) != 0u8 {
+        out.set(i, 1u8);
+      }
+    }
+    return false;
+  }
+  if n.kind == HIR_CONCAT {
+    let mut i = n.child_end - 1;
+    while i >= n.child_start {
+      if !compute_last_bytes(hir, hir.children.get(i), out) {
+        return false;
+      }
+      i = i - 1;
+    }
+    return true;
+  }
+  if n.kind == HIR_ALT {
+    let mut nullable = false;
+    let mut i = n.child_start;
+    while i < n.child_end {
+      if compute_last_bytes(hir, hir.children.get(i), out) {
+        nullable = true;
+      }
+      i = i + 1;
+    }
+    return nullable;
+  }
+  if n.kind == HIR_REPEAT {
+    let child_null = compute_last_bytes(hir, n.child_start, out);
+    return n.min_rep == 0 || child_null;
+  }
+  return true;
+}
+
+fn flatten_top_concat(hir : &Hir, id : i32, out : &mut Vec<i32>) -> void {
+  let n = hir.nodes.get(id);
+  if n.kind == HIR_CONCAT {
+    let mut i = n.child_start;
+    while i < n.child_end {
+      flatten_top_concat(hir, hir.children.get(i), out);
+      i = i + 1;
+    }
+  } else {
+    out.push(id);
+  }
+}
+
+fn count_bitmap_bytes(bm : &Vec<u8>) -> i32 {
+  let mut cnt = 0;
+  for i in 0..256 {
+    if bm.get(i) != 0u8 {
+      cnt = cnt + 1;
+    }
+  }
+  return cnt;
+}
+
+struct ContextualByte {
+  found : bool,
+  byte_val : u8,
+  has_prev : bool,
+  prev_bm : Vec<u8>,
+  has_next : bool,
+  next_bm : Vec<u8>,
+  score : i32,
+}
+
+/// Find the most selective required 1-byte literal inside a top-level concatenation, together
+/// with exact adjacent byte-class bitmaps (`prev_bm` at `pos - 1`, `next_bm` at `pos + 1`).
+fn extract_best_contextual_byte(hir : &Hir) -> ContextualByte {
+  let mut best = ContextualByte {
+    found : false,
+    byte_val : 0u8,
+    has_prev : false,
+    prev_bm : Vec<u8>::new(),
+    has_next : false,
+    next_bm : Vec<u8>::new(),
+    score : -1,
+  };
+  let mut elems = Vec<i32>::new();
+  flatten_top_concat(hir, hir.root, &mut elems);
+  let k = elems.len();
+  if k < 2 {
+    return best;
+  }
+  for idx in 0..k {
+    let en = hir.nodes.get(elems.get(idx));
+    if en.kind == HIR_BYTE {
+      let mut prev_bm = empty_bitmap();
+      let mut has_prev = false;
+      let mut j = idx - 1;
+      while j >= 0 {
+        if !compute_last_bytes(hir, elems.get(j), &mut prev_bm) {
+          has_prev = true;
+          break;
+        }
+        j = j - 1;
+      }
+      let p_cnt = if has_prev {
+        count_bitmap_bytes(&prev_bm)
+      } else {
+        256
+      };
+      if p_cnt == 0 || p_cnt >= 160 {
+        has_prev = false;
+      }
+
+      let mut next_bm = empty_bitmap();
+      let mut has_next = false;
+      let mut r = idx + 1;
+      while r < k {
+        if !compute_start_bytes(hir, elems.get(r), &mut next_bm) {
+          has_next = true;
+          break;
+        }
+        r = r + 1;
+      }
+      let n_cnt = if has_next {
+        count_bitmap_bytes(&next_bm)
+      } else {
+        256
+      };
+      if n_cnt == 0 || n_cnt >= 160 {
+        has_next = false;
+      }
+
+      let mut sc = 255 - byte_frequency_rank(en.byte_val);
+      if has_prev {
+        sc = sc + (256 - p_cnt);
+      }
+      if has_next {
+        sc = sc + (256 - n_cnt);
+      }
+      if has_prev && has_next {
+        sc = sc + 160;
+      }
+      if sc > best.score {
+        best = ContextualByte {
+          found : true,
+          byte_val : en.byte_val,
+          has_prev : has_prev,
+          prev_bm : prev_bm,
+          has_next : has_next,
+          next_bm : next_bm,
+          score : sc,
+        };
+      }
+    }
+  }
+  return best;
+}
+
+/// Choose the strongest SIMD prefilter for `hir`.
+pub fn build_prefilter_for_hir(hir : &Hir, fast : &LiteralFastInfo) -> Prefilter {
+  // 1. Exact literal or exact literal alternation (highest priority!).
+  if fast.is_literal && !fast.lits.is_empty() {
+    let exact = !fast.start_anchored && !fast.end_anchored && !fast.word_bounded;
+    let pf = Prefilter::from_literals(&fast.lits, fast.icase, exact, false);
+    if pf.is_active() {
+      return pf;
+    }
+  }
+
+  // 2. Prefix literal set across top-level alternation (`(foo|bar)\d+` -> Teddy `["foo", "bar"]`).
+  let rn = hir.nodes.get(hir.root);
+  if rn.kind == HIR_ALT {
+    let bcount = rn.child_end - rn.child_start;
+    if bcount >= 2 && bcount <= 64 {
+      let mut prefixes = Vec<Vec<u8>>::new();
+      let mut all_have = true;
+      let mut any_ic = false;
+      let mut any_cs = false;
+      let mut bi = rn.child_start;
+      while bi < rn.child_end {
+        let mut pref = Vec<u8>::new();
+        let mut ic = false;
+        let mut cs = false;
+        extract_prefix_literal(hir, hir.children.get(bi), &mut pref, &mut ic, &mut cs);
+        if pref.is_empty() || (ic && cs) {
+          all_have = false;
+          break;
+        }
+        if ic {
+          any_ic = true;
+        }
+        if cs {
+          any_cs = true;
+        }
+        prefixes.push(pref);
+        bi = bi + 1;
+      }
+      if all_have && !(any_ic && any_cs) {
+        let pf = Prefilter::from_literals(&prefixes, any_ic, false, false);
+        if pf.is_active() {
+          return pf;
+        }
+      }
+    }
+  }
+
+  // 3. Compare single prefix literal vs required inner literal (len >= 2); pick the stronger one!
+  let mut pref = Vec<u8>::new();
+  let mut pref_ic = false;
+  let mut pref_cs = false;
+  extract_prefix_literal(hir, hir.root, &mut pref, &mut pref_ic, &mut pref_cs);
+  let pref_valid = !pref.is_empty() && !(pref_ic && pref_cs);
+  let pref_score = if pref_valid {
+    literal_score(&pref)
+  } else {
+    0
+  };
+
+  let mut inner = Vec<u8>::new();
+  let mut inner_ic = false;
+  let mut inner_score = 0;
+  extract_best_inner_literal(hir, hir.root, &mut inner, &mut inner_ic, &mut inner_score);
+
+  if inner.len() >= 2 && inner_score > pref_score + 40 {
+    let sl = inner.as_slice_all();
+    return Prefilter::from_single_literal(&sl, inner_ic, false, true);
+  }
+  if pref_valid && pref.len() >= 2 {
+    let sl = pref.as_slice_all();
+    return Prefilter::from_single_literal(&sl, pref_ic, false, false);
+  }
+  if inner.len() >= 2 {
+    let sl = inner.as_slice_all();
+    return Prefilter::from_single_literal(&sl, inner_ic, false, true);
+  }
+
+  // 4. Contextual 1-byte literal inside a top-level concatenation (e.g. `[A-Z]{6}_[0-9]{4}`,
+  //    `[0-9]{4}-[0-9]{2}-[0-9]{2}`, `\d+:\d+`, `_[0-9]+`).
+  let ctx = extract_best_contextual_byte(hir);
+  let mut start_bm = empty_bitmap();
+  let nullable = compute_start_bytes(hir, hir.root, &mut start_bm);
+  let start_count = if !nullable {
+    count_bitmap_bytes(&start_bm)
+  } else {
+    256
+  };
+
+  if ctx.found && (ctx.has_prev || ctx.has_next) {
+    if nullable || start_count > 3 || (ctx.has_prev && ctx.has_next) {
+      return Prefilter::from_byte_context(
+        ctx.byte_val,
+        ctx.has_prev,
+        &ctx.prev_bm,
+        ctx.has_next,
+        &ctx.next_bm
+      );
+    }
+  }
+  if pref_valid {
+    let sl = pref.as_slice_all();
+    return Prefilter::from_single_literal(&sl, pref_ic, false, false);
+  }
+  if ctx.found && (nullable || start_count > 4) {
+    return Prefilter::from_byte_context(ctx.byte_val, false, &ctx.prev_bm, false, &ctx.next_bm);
+  }
+  if !nullable {
+    let pf = Prefilter::from_start_bytes(&start_bm);
+    if pf.is_active() {
+      return pf;
+    }
+  }
+  if ctx.found {
+    return Prefilter::from_byte_context(ctx.byte_val, false, &ctx.prev_bm, false, &ctx.next_bm);
+  }
+  return Prefilter::none();
+}

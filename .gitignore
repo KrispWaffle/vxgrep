@@ -1,0 +1,8 @@
+/build/
+*.o
+*.out
+*.profraw
+*.profdata
+__pycache__/
+*.pyc
+.DS_Store

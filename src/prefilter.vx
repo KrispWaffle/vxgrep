@@ -1,0 +1,1729 @@
+//===- prefilter.vx - SIMD and zero-copy Teddy prefilters ----------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Pure safe Vx SIMD prefilters (0 unsafe blocks):
+//   - 64-byte SIMD single-byte scan (`Slice::find_byte`)
+//   - 64-byte AVX2 unrolled memchr2 / memchr3
+//   - 64-byte AVX2 unrolled rare-byte pair literal scan (case-sensitive and -i ASCII)
+//   - Zero-copy SIMD Slim Teddy (1-byte & 2-byte `lookup_or_zero` / pshufb) for 2..64 literals
+//   - 64-byte SIMD byte-range and nibble-bitmap class prefilters
+
+import core::num;
+import core::option;
+import core::simd;
+import core::slice;
+import std::vec;
+import vx_grep::bytes;
+
+const PF_NONE : i32 = 0;
+const PF_BYTE1 : i32 = 1;
+const PF_BYTE2 : i32 = 2;
+const PF_BYTE3 : i32 = 3;
+const PF_LIT_EXACT : i32 = 4;
+const PF_LIT_ICASE : i32 = 5;
+const PF_TEDDY1 : i32 = 6;
+const PF_TEDDY2 : i32 = 7;
+const PF_RANGE1 : i32 = 8;
+const PF_RANGE2 : i32 = 9;
+const PF_CLASS_BITMAP : i32 = 10;
+const PF_TEDDY3 : i32 = 11;
+const PF_BYTE_CTX_BOTH_RANGE : i32 = 12;
+const PF_BYTE_CTX_PREV_RANGE : i32 = 13;
+const PF_BYTE_CTX_NEXT_RANGE : i32 = 14;
+const PF_BYTE_CTX_BM : i32 = 15;
+
+/// Match candidate returned by a prefilter: `[start, end)` in the haystack.
+/// When `Prefilter::is_exact` is true, `[start, end)` is already a complete regex match.
+struct PrefilterHit {
+  start : i32,
+  end : i32,
+}
+
+impl Copy for PrefilterHit {}
+
+/// Flattened multi-literal storage (avoids nested `Vec<Vec<u8>>` indirection in hot verification).
+struct LiteralSet {
+  // All literal bytes packed contiguously. For case-insensitive sets, stored lowercased.
+  data : Vec<u8>,
+  // Start offset of each literal in `data`.
+  offsets : Vec<i32>,
+  // Byte length of each literal.
+  lengths : Vec<i32>,
+  // Minimum literal length across the set.
+  min_len : i32,
+  // True when every literal is ASCII case-insensitive.
+  icase : bool,
+  // For each of the 8 Teddy buckets: start/end index in `bucket_lits`.
+  bucket_starts : Vec<i32>,
+  bucket_ends : Vec<i32>,
+  bucket_lits : Vec<i32>,
+}
+
+impl LiteralSet {
+  pub fn empty() -> LiteralSet {
+    let mut bs = Vec<i32>::with_capacity(8);
+    let mut be = Vec<i32>::with_capacity(8);
+    for _i in 0..8 {
+      bs.push(0);
+      be.push(0);
+    }
+    return LiteralSet {
+      data : Vec<u8>::new(),
+      offsets : Vec<i32>::new(),
+      lengths : Vec<i32>::new(),
+      min_len : 0,
+      icase : false,
+      bucket_starts : bs,
+      bucket_ends : be,
+      bucket_lits : Vec<i32>::new(),
+    };
+  }
+
+  pub fn count(self : &LiteralSet) -> i32 {
+    return self.lengths.len();
+  }
+
+  pub fn build(lits : &Vec<Vec<u8>>, icase : bool) -> LiteralSet {
+    let n = lits.len();
+    let mut data = Vec<u8>::new();
+    let mut offsets = Vec<i32>::with_capacity(n);
+    let mut lengths = Vec<i32>::with_capacity(n);
+    let mut min_len = 2147483647;
+    for i in 0..n {
+      let lit = lits.get_ref(i);
+      let l = lit.len();
+      offsets.push(data.len());
+      lengths.push(l);
+      if l < min_len {
+        min_len = l;
+      }
+      if icase {
+        for k in 0..l {
+          data.push(ascii_lower(lit.get(k)));
+        }
+      } else {
+        let lit_sl = lit.as_slice_all();
+        data.extend_from_slice(&lit_sl);
+      }
+    }
+    if n == 0 {
+      min_len = 0;
+    }
+    // Group literal indices by bucket `idx & 7`.
+    let mut bucket_starts = Vec<i32>::with_capacity(8);
+    let mut bucket_ends = Vec<i32>::with_capacity(8);
+    let mut bucket_lits = Vec<i32>::with_capacity(n);
+    for b in 0..8 {
+      bucket_starts.push(bucket_lits.len());
+      for idx in 0..n {
+        if (idx & 7) == b {
+          bucket_lits.push(idx);
+        }
+      }
+      bucket_ends.push(bucket_lits.len());
+    }
+    return LiteralSet {
+      data : data,
+      offsets : offsets,
+      lengths : lengths,
+      min_len : min_len,
+      icase : icase,
+      bucket_starts : bucket_starts,
+      bucket_ends : bucket_ends,
+      bucket_lits : bucket_lits,
+    };
+  }
+}
+
+/// Compiled SIMD prefilter. Immutable and `Sync` across worker threads.
+struct Prefilter {
+  kind : i32,
+  // True when a hit from this prefilter is already a complete match of the whole pattern.
+  is_exact : bool,
+  // True when this prefilter finds an *inner* required literal rather than a prefix.
+  // The line containing the inner literal must still be verified by the regex engine.
+  is_inner : bool,
+  // Single/multi-byte targets, or rare-byte pair targets, or range bounds `[b0..=b1]`, `[b2..=b3]`.
+  b0 : u8,
+  b1 : u8,
+  b2 : u8,
+  b3 : u8,
+  // Rare-byte offsets inside single literal (`off0`, `off1`) or Teddy (`off0`, `off1`, `off2`), and fold masks.
+  off0 : i32,
+  off1 : i32,
+  off2 : i32,
+  fold0 : u8,
+  fold1 : u8,
+  // Single literal bytes (lowercased when `PF_LIT_ICASE`).
+  lit : Vec<u8>,
+  // Multi-literal set for Teddy.
+  lits : LiteralSet,
+  // 16-byte nibble lookup tables for Slim Teddy (positions `off0`, `off1`, `off2`).
+  lo0 : <16 x u8>,
+  hi0 : <16 x u8>,
+  lo1 : <16 x u8>,
+  hi1 : <16 x u8>,
+  lo2 : <16 x u8>,
+  hi2 : <16 x u8>,
+  // Scalar copies of Teddy nibble tables (for fast bucket extraction on rare hits).
+  lo0_arr : Vec<u8>,
+  hi0_arr : Vec<u8>,
+  lo1_arr : Vec<u8>,
+  hi1_arr : Vec<u8>,
+  lo2_arr : Vec<u8>,
+  hi2_arr : Vec<u8>,
+  // 256-byte membership table for `PF_CLASS_BITMAP`.
+  class_table : Vec<u8>,
+  // Contextual byte prefilter neighbor constraints (`prev` at `pos - 1`, `next` at `pos + 1`).
+  p_lo : u8,
+  p_hi : u8,
+  n_lo : u8,
+  n_hi : u8,
+  has_prev_bm : bool,
+  has_next_bm : bool,
+  prev_bm : Vec<u8>,
+  next_bm : Vec<u8>,
+}
+
+fn empty_vec16() -> <16 x u8> {
+  return splat(0u8);
+}
+
+fn vec16_from_slice(s : &Slice<u8>) -> <16 x u8> {
+  return s.lanes16(0);
+}
+
+/// Choose the two rarest distinct-offset bytes in `lit` for rare-byte pair SIMD scanning.
+fn pick_rare_pair(lit : &Slice<u8>) -> (i32, i32) {
+  let n = lit.len();
+  let mut best0 = 0;
+  let mut rank0 = byte_frequency_rank(lit[0]);
+  for i in 1..n {
+    let r = byte_frequency_rank(lit[i]);
+    if r < rank0 {
+      rank0 = r;
+      best0 = i;
+    }
+  }
+  let mut best1 = if best0 == 0 {
+    1
+  } else {
+    0
+  };
+  let mut rank1 = 1000;
+  for i in 0..n {
+    if i != best0 {
+      let mut r = byte_frequency_rank(lit[i]);
+      // Prefer a byte distinct from `lit[best0]` so both SIMD checks filter independently.
+      if ascii_lower(lit[i]) == ascii_lower(lit[best0]) {
+        r = r + 300;
+      }
+      if r < rank1 {
+        rank1 = r;
+        best1 = i;
+      }
+    }
+  }
+  return (best0, best1);
+}
+
+/// Choose up to 3 rarest distinct byte positions in `0..set.min_len` across all literals in `set`.
+/// Automatically skips shared prefixes like `vx_file_` and picks the most discriminating positions!
+fn pick_rare_teddy_offsets(set : &LiteralSet) -> (i32, i32, i32) {
+  let m = set.min_len;
+  let count = set.count();
+  if m <= 1 {
+    return (0, 0, 0);
+  }
+  let mut scores = Vec<i32>::with_capacity(m);
+  for pos in 0..m {
+    let mut sum = 0;
+    for idx in 0..count {
+      let b = set.data.get(set.offsets.get(idx) + pos);
+      sum = sum + byte_frequency_rank(b);
+    }
+    scores.push(sum);
+  }
+  let mut b0 = 0;
+  let mut s0 = scores.get(0);
+  for pos in 1..m {
+    let sc = scores.get(pos);
+    if sc < s0 {
+      s0 = sc;
+      b0 = pos;
+    }
+  }
+  let mut b1 = if b0 == 0 {
+    1
+  } else {
+    0
+  };
+  let mut s1 = 2147483647;
+  for pos in 0..m {
+    if pos != b0 {
+      let sc = scores.get(pos);
+      if sc < s1 {
+        s1 = sc;
+        b1 = pos;
+      }
+    }
+  }
+  if m < 3 {
+    return (b0, b1, 0);
+  }
+  let mut b2 = 0;
+  let mut s2 = 2147483647;
+  for pos in 0..m {
+    if pos != b0 && pos != b1 {
+      let sc = scores.get(pos);
+      if sc < s2 {
+        s2 = sc;
+        b2 = pos;
+      }
+    }
+  }
+  return (b0, b1, b2);
+}
+
+fn add_teddy_byte(lo : &mut Vec<u8>, hi : &mut Vec<u8>, b : u8, bit : u8) -> void {
+  let l_idx = (b & 15u8) as i32;
+  let h_idx = (b >> 4u8) as i32;
+  lo.set(l_idx, lo.get(l_idx) | bit);
+  hi.set(h_idx, hi.get(h_idx) | bit);
+}
+
+impl Prefilter {
+  pub fn none() -> Prefilter {
+    return Prefilter {
+      kind : PF_NONE,
+      is_exact : false,
+      is_inner : false,
+      b0 : 0u8,
+      b1 : 0u8,
+      b2 : 0u8,
+      b3 : 0u8,
+      off0 : 0,
+      off1 : 0,
+      off2 : 0,
+      fold0 : 0u8,
+      fold1 : 0u8,
+      lit : Vec<u8>::new(),
+      lits : LiteralSet::empty(),
+      lo0 : empty_vec16(),
+      hi0 : empty_vec16(),
+      lo1 : empty_vec16(),
+      hi1 : empty_vec16(),
+      lo2 : empty_vec16(),
+      hi2 : empty_vec16(),
+      lo0_arr : Vec<u8>::new(),
+      hi0_arr : Vec<u8>::new(),
+      lo1_arr : Vec<u8>::new(),
+      hi1_arr : Vec<u8>::new(),
+      lo2_arr : Vec<u8>::new(),
+      hi2_arr : Vec<u8>::new(),
+      class_table : Vec<u8>::new(),
+      p_lo : 0u8,
+      p_hi : 0u8,
+      n_lo : 0u8,
+      n_hi : 0u8,
+      has_prev_bm : false,
+      has_next_bm : false,
+      prev_bm : Vec<u8>::new(),
+      next_bm : Vec<u8>::new(),
+    };
+  }
+
+  pub fn is_active(self : &Prefilter) -> bool {
+    return self.kind != PF_NONE;
+  }
+
+  /// Build a prefilter for a single literal (`exact` = true when the literal is the entire pattern).
+  pub fn from_single_literal(lit_in : &Slice<u8>, icase : bool, is_exact : bool, is_inner : bool) -> Prefilter {
+    let n = lit_in.len();
+    if n == 0 {
+      return Prefilter::none();
+    }
+    let mut pf = Prefilter::none();
+    pf.is_exact = is_exact;
+    pf.is_inner = is_inner;
+    if n == 1 {
+      let b = lit_in[0];
+      if icase && is_ascii_alpha(b) {
+        pf.kind = PF_BYTE2;
+        pf.b0 = ascii_lower(b);
+        pf.b1 = ascii_upper(b);
+      } else {
+        pf.kind = PF_BYTE1;
+        pf.b0 = b;
+      }
+      pf.lit.push(if icase {
+        ascii_lower(b)
+      } else {
+        b
+      });
+      return pf;
+    }
+    let (o0, o1) = pick_rare_pair(lit_in);
+    pf.off0 = o0;
+    pf.off1 = o1;
+    if icase {
+      pf.kind = PF_LIT_ICASE;
+      pf.lit = Vec<u8>::with_capacity(n);
+      for i in 0..n {
+        pf.lit.push(ascii_lower(lit_in[i]));
+      }
+      let c0 = pf.lit.get(o0);
+      let c1 = pf.lit.get(o1);
+      pf.fold0 = if is_ascii_alpha(c0) {
+        32u8
+      } else {
+        0u8
+      };
+      pf.fold1 = if is_ascii_alpha(c1) {
+        32u8
+      } else {
+        0u8
+      };
+      pf.b0 = c0 | pf.fold0;
+      pf.b1 = c1 | pf.fold1;
+    } else {
+      pf.kind = PF_LIT_EXACT;
+      pf.lit = clone_slice(lit_in);
+      pf.b0 = pf.lit.get(o0);
+      pf.b1 = pf.lit.get(o1);
+    }
+    return pf;
+  }
+
+  /// Build a prefilter for multiple literals (2..64 literals -> Slim Teddy or memchr2/3).
+  pub fn from_literals(lits_in : &Vec<Vec<u8>>, icase : bool, is_exact : bool, is_inner : bool) -> Prefilter {
+    let count = lits_in.len();
+    if count == 0 {
+      return Prefilter::none();
+    }
+    if count == 1 {
+      let first_sl = lits_in.get_ref(0).as_slice_all();
+      return Prefilter::from_single_literal(&first_sl, icase, is_exact, is_inner);
+    }
+    let set = LiteralSet::build(lits_in, icase);
+    if set.min_len == 0 || count > 64 {
+      return Prefilter::none();
+    }
+    // Check if all literals are 1-byte and fit in memchr2/memchr3.
+    if set.min_len == 1 {
+      let mut distinct = Vec<u8>::new();
+      let mut all_len_1 = true;
+      for i in 0..count {
+        if set.lengths.get(i) != 1 {
+          all_len_1 = false;
+        }
+        let b = set.data.get(set.offsets.get(i));
+        let mut seen = false;
+        for j in 0..distinct.len() {
+          if distinct.get(j) == b {
+            seen = true;
+          }
+        }
+        if !seen {
+          distinct.push(b);
+          if icase && is_ascii_alpha(b) {
+            distinct.push(ascii_upper(b));
+          }
+        }
+      }
+      if distinct.len() <= 3 && (all_len_1 || !is_exact) {
+        let mut pf = Prefilter::none();
+        pf.is_exact = is_exact && all_len_1;
+        pf.is_inner = is_inner;
+        pf.b0 = distinct.get(0);
+        if distinct.len() == 1 {
+          pf.kind = PF_BYTE1;
+        } else if distinct.len() == 2 {
+          pf.kind = PF_BYTE2;
+          pf.b1 = distinct.get(1);
+        } else {
+          pf.kind = PF_BYTE3;
+          pf.b1 = distinct.get(1);
+          pf.b2 = distinct.get(2);
+        }
+        return pf;
+      }
+    }
+
+    // Build Rare-Offset Slim Teddy nibble lookup tables (3-byte for min_len >= 3, 2-byte for >= 2).
+    let (t0, t1, t2) = pick_rare_teddy_offsets(&set);
+    let mut lo0 = Vec<u8>::with_capacity(16);
+    let mut hi0 = Vec<u8>::with_capacity(16);
+    let mut lo1 = Vec<u8>::with_capacity(16);
+    let mut hi1 = Vec<u8>::with_capacity(16);
+    let mut lo2 = Vec<u8>::with_capacity(16);
+    let mut hi2 = Vec<u8>::with_capacity(16);
+    for _i in 0..16 {
+      lo0.push(0u8);
+      hi0.push(0u8);
+      lo1.push(0u8);
+      hi1.push(0u8);
+      lo2.push(0u8);
+      hi2.push(0u8);
+    }
+    let use_three = set.min_len >= 3;
+    let use_two = set.min_len >= 2;
+    for idx in 0..count {
+      let bit : u8 = (1u8 << ((idx & 7) as u8));
+      let off = set.offsets.get(idx);
+      let c0 = set.data.get(off + t0);
+      add_teddy_byte(&mut lo0, &mut hi0, c0, bit);
+      if icase && is_ascii_alpha(c0) {
+        add_teddy_byte(&mut lo0, &mut hi0, ascii_upper(c0), bit);
+      }
+      if use_two {
+        let c1 = set.data.get(off + t1);
+        add_teddy_byte(&mut lo1, &mut hi1, c1, bit);
+        if icase && is_ascii_alpha(c1) {
+          add_teddy_byte(&mut lo1, &mut hi1, ascii_upper(c1), bit);
+        }
+      }
+      if use_three {
+        let c2 = set.data.get(off + t2);
+        add_teddy_byte(&mut lo2, &mut hi2, c2, bit);
+        if icase && is_ascii_alpha(c2) {
+          add_teddy_byte(&mut lo2, &mut hi2, ascii_upper(c2), bit);
+        }
+      }
+    }
+    let mut pf = Prefilter::none();
+    pf.kind = if use_three {
+      PF_TEDDY3
+    } else if use_two {
+      PF_TEDDY2
+    } else {
+      PF_TEDDY1
+    };
+    pf.off0 = t0;
+    pf.off1 = t1;
+    pf.off2 = t2;
+    pf.is_exact = is_exact;
+    pf.is_inner = is_inner;
+    pf.lits = set;
+    let lo0_sl = lo0.as_slice_all();
+    let hi0_sl = hi0.as_slice_all();
+    let lo1_sl = lo1.as_slice_all();
+    let hi1_sl = hi1.as_slice_all();
+    let lo2_sl = lo2.as_slice_all();
+    let hi2_sl = hi2.as_slice_all();
+    pf.lo0 = vec16_from_slice(&lo0_sl);
+    pf.hi0 = vec16_from_slice(&hi0_sl);
+    pf.lo1 = vec16_from_slice(&lo1_sl);
+    pf.hi1 = vec16_from_slice(&hi1_sl);
+    pf.lo2 = vec16_from_slice(&lo2_sl);
+    pf.hi2 = vec16_from_slice(&hi2_sl);
+    pf.lo0_arr = lo0;
+    pf.hi0_arr = hi0;
+    pf.lo1_arr = lo1;
+    pf.hi1_arr = hi1;
+    pf.lo2_arr = lo2;
+    pf.hi2_arr = hi2;
+    return pf;
+  }
+
+  /// Build a prefilter from a 256-entry byte membership bitmap (0 or 1 per byte).
+  /// Picks single byte / memchr2 / memchr3 / 1-range / 2-range / SIMD nibble bitmap.
+  pub fn from_start_bytes(allowed : &Vec<u8>) -> Prefilter {
+    let mut count = 0;
+    let mut b0 = 0u8;
+    let mut b1 = 0u8;
+    let mut b2 = 0u8;
+    for i in 0..256 {
+      if allowed.get(i) != 0u8 {
+        if count == 0 {
+          b0 = i as u8;
+        } else if count == 1 {
+          b1 = i as u8;
+        } else if count == 2 {
+          b2 = i as u8;
+        }
+        count = count + 1;
+      }
+    }
+    // Skip prefiltering if the starting class matches too much of typical text (> 96 bytes).
+    if count == 0 || count > 96 {
+      return Prefilter::none();
+    }
+    let mut pf = Prefilter::none();
+    if count == 1 {
+      pf.kind = PF_BYTE1;
+      pf.b0 = b0;
+      return pf;
+    }
+    if count == 2 {
+      pf.kind = PF_BYTE2;
+      pf.b0 = b0;
+      pf.b1 = b1;
+      return pf;
+    }
+    if count == 3 {
+      pf.kind = PF_BYTE3;
+      pf.b0 = b0;
+      pf.b1 = b1;
+      pf.b2 = b2;
+      return pf;
+    }
+    // Count contiguous ranges.
+    let mut ranges = 0;
+    let mut r0_lo = 0u8;
+    let mut r0_hi = 0u8;
+    let mut r1_lo = 0u8;
+    let mut r1_hi = 0u8;
+    let mut in_run = false;
+    for i in 0..256 {
+      let is_set = allowed.get(i) != 0u8;
+      if is_set && !in_run {
+        in_run = true;
+        if ranges == 0 {
+          r0_lo = i as u8; r0_hi = i as u8;
+        } else if ranges == 1 {
+          r1_lo = i as u8; r1_hi = i as u8;
+        }
+        ranges = ranges + 1;
+      } else if is_set && in_run {
+        if ranges == 1 {
+          r0_hi = i as u8;
+        } else if ranges == 2 {
+          r1_hi = i as u8;
+        }
+      } else {
+        in_run = false;
+      }
+    }
+    if ranges == 1 {
+      pf.kind = PF_RANGE1;
+      pf.b0 = r0_lo;
+      pf.b1 = r0_hi;
+      return pf;
+    }
+    if ranges == 2 {
+      pf.kind = PF_RANGE2;
+      pf.b0 = r0_lo;
+      pf.b1 = r0_hi;
+      pf.b2 = r1_lo;
+      pf.b3 = r1_hi;
+      return pf;
+    }
+    // General byte class: build 8-group nibble lookup mask (each high nibble 0..15 split into
+    // low 8 values via `lo0`/`hi0` and high 8 values via `lo1`/`hi1`).
+    // Actually: byte `b` has high nibble `h = b >> 4` (0..15) and low nibble `l = b & 15` (0..15).
+    // Split into `h < 8` (bit `1 << h` in `lo0[l]`, mask `1 << h` in `hi0[h]`) and
+    // `h >= 8` (bit `1 << (h - 8)` in `lo1[l]`, mask `1 << (h - 8)` in `hi1[h]`).
+    // This is 100% exact for ANY arbitrary 256-byte set in 4 pshufb instructions per 16 bytes!
+    let mut lo0 = Vec<u8>::with_capacity(16);
+    let mut hi0 = Vec<u8>::with_capacity(16);
+    let mut lo1 = Vec<u8>::with_capacity(16);
+    let mut hi1 = Vec<u8>::with_capacity(16);
+    for h in 0..16 {
+      lo0.push(0u8);
+      lo1.push(0u8);
+      hi0.push(if h < 8 {
+        (1u8 << (h as u8))
+      } else {
+        0u8
+      });
+      hi1.push(if h >= 8 {
+        (1u8 << ((h - 8) as u8))
+      } else {
+        0u8
+      });
+    }
+    for i in 0..256 {
+      if allowed.get(i) != 0u8 {
+        let l = i & 15;
+        let h = i >> 4;
+        if h < 8 {
+          lo0.set(l, lo0.get(l) | (1u8 << (h as u8)));
+        } else {
+          lo1.set(l, lo1.get(l) | (1u8 << ((h - 8) as u8)));
+        }
+      }
+    }
+    pf.kind = PF_CLASS_BITMAP;
+    let lo0_sl = lo0.as_slice_all();
+    let hi0_sl = hi0.as_slice_all();
+    let lo1_sl = lo1.as_slice_all();
+    let hi1_sl = hi1.as_slice_all();
+    pf.lo0 = vec16_from_slice(&lo0_sl);
+    pf.hi0 = vec16_from_slice(&hi0_sl);
+    pf.lo1 = vec16_from_slice(&lo1_sl);
+    pf.hi1 = vec16_from_slice(&hi1_sl);
+    pf.class_table = clone_vec_u8(allowed);
+    return pf;
+  }
+
+  /// Build a contextual 1-byte SIMD prefilter: matches `b` at `pos`, optionally constrained by
+  /// `prev_bm` at `pos - 1` and/or `next_bm` at `pos + 1`.
+  pub fn from_byte_context(
+    b : u8,
+    has_prev : bool,
+    prev_bm_in : &Vec<u8>,
+    has_next : bool,
+    next_bm_in : &Vec<u8>
+  ) -> Prefilter {
+    let mut pf = Prefilter::none();
+    pf.is_exact = false;
+    pf.is_inner = true;
+    pf.b0 = b;
+    pf.lit.push(b);
+    if !has_prev && !has_next {
+      pf.kind = PF_BYTE1;
+      return pf;
+    }
+    let (p_rng, p_lo, p_hi) = if has_prev {
+      bitmap_single_range(prev_bm_in)
+    } else {
+      (false, 0u8, 0u8)
+    };
+    let (n_rng, n_lo, n_hi) = if has_next {
+      bitmap_single_range(next_bm_in)
+    } else {
+      (false, 0u8, 0u8)
+    };
+    if has_prev && has_next && p_rng && n_rng {
+      pf.kind = PF_BYTE_CTX_BOTH_RANGE;
+      pf.p_lo = p_lo;
+      pf.p_hi = p_hi;
+      pf.n_lo = n_lo;
+      pf.n_hi = n_hi;
+      return pf;
+    }
+    if has_prev && p_rng {
+      pf.kind = PF_BYTE_CTX_PREV_RANGE;
+      pf.p_lo = p_lo;
+      pf.p_hi = p_hi;
+      pf.has_next_bm = has_next;
+      if has_next {
+        pf.next_bm = clone_vec_u8(next_bm_in);
+      }
+      return pf;
+    }
+    if has_next && n_rng {
+      pf.kind = PF_BYTE_CTX_NEXT_RANGE;
+      pf.n_lo = n_lo;
+      pf.n_hi = n_hi;
+      pf.has_prev_bm = has_prev;
+      if has_prev {
+        pf.prev_bm = clone_vec_u8(prev_bm_in);
+      }
+      return pf;
+    }
+    pf.kind = PF_BYTE_CTX_BM;
+    pf.has_prev_bm = has_prev;
+    pf.has_next_bm = has_next;
+    if has_prev {
+      pf.prev_bm = clone_vec_u8(prev_bm_in);
+    }
+    if has_next {
+      pf.next_bm = clone_vec_u8(next_bm_in);
+    }
+    return pf;
+  }
+
+  /// Find the first candidate hit at or after `from` in `hay`.
+  /// Returns `PrefilterHit { start: -1, end: -1 }` when no candidate exists.
+  pub fn find(self : &Prefilter, hay : &Slice<u8>, from : i32) -> PrefilterHit {
+    let k = self.kind;
+    if k == PF_LIT_EXACT {
+      return self.find_lit_exact(hay, from);
+    }
+    if k == PF_BYTE1 {
+      let at = find_byte_from(hay, self.b0, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    if k == PF_LIT_ICASE {
+      return self.find_lit_icase(hay, from);
+    }
+    if k == PF_TEDDY3 {
+      return self.find_teddy3(hay, from);
+    }
+    if k == PF_TEDDY2 {
+      return self.find_teddy2(hay, from);
+    }
+    if k == PF_TEDDY1 {
+      return self.find_teddy1(hay, from);
+    }
+    if k == PF_BYTE2 {
+      let at = find_byte2(hay, self.b0, self.b1, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    if k == PF_BYTE3 {
+      let at = find_byte3(hay, self.b0, self.b1, self.b2, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    if k == PF_RANGE1 {
+      let at = find_range1(hay, self.b0, self.b1, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    if k == PF_RANGE2 {
+      let at = find_range2(hay, self.b0, self.b1, self.b2, self.b3, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    if k == PF_CLASS_BITMAP {
+      let at = self.find_class_bitmap(hay, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    if k == PF_BYTE_CTX_BOTH_RANGE {
+      let at = self.find_byte_ctx_both_range(hay, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    if k == PF_BYTE_CTX_PREV_RANGE {
+      let at = self.find_byte_ctx_prev_range(hay, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    if k == PF_BYTE_CTX_NEXT_RANGE {
+      let at = self.find_byte_ctx_next_range(hay, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    if k == PF_BYTE_CTX_BM {
+      let at = self.find_byte_ctx_bm(hay, from);
+      if at < 0 {
+        return PrefilterHit {
+          start : -1, end : -1
+        };
+      }
+      return PrefilterHit {
+        start : at, end : at + 1
+      };
+    }
+    return PrefilterHit {
+      start : from, end : from
+    };
+  }
+
+  /// 64-byte unrolled AVX2 rare-byte pair search for an exact literal (len >= 2).
+  /// Uses a zero-call inner SIMD loop so `v_b0`/`v_b1` stay pinned in YMM registers (0 stack reloads!).
+  fn find_lit_exact(self : &Prefilter, hay : &Slice<u8>, from : i32) -> PrefilterHit {
+    let n = hay.len();
+    let lit = self.lit.as_slice_all();
+    let m = lit.len();
+    if m == 0 || from + m > n {
+      return PrefilterHit {
+        start : -1, end : -1
+      };
+    }
+    let last_start = n - m;
+    let o0 = self.off0;
+    let o1 = self.off1;
+    let b0 = self.b0;
+    let b1 = self.b1;
+    let max_off = if o0 > o1 {
+      o0
+    } else {
+      o1
+    };
+    let v_b0 : <32 x u8> = splat(b0);
+    let v_b1 : <32 x u8> = splat(b1);
+    let mut lim64 = n - 64 - max_off;
+    if last_start - 63 < lim64 {
+      lim64 = last_start - 63;
+    }
+    let mut pos = from;
+    while pos <= lim64 {
+      let mut mask : u64 = 0u64;
+      while pos <= lim64 {
+        let eq0a = (hay.lanes32(pos + o0) == v_b0) & (hay.lanes32(pos + o1) == v_b1);
+        let eq0b = (hay.lanes32(pos + 32 + o0) == v_b0) & (hay.lanes32(pos + 32 + o1) == v_b1);
+        if (eq0a | eq0b).any() {
+          mask = eq0a.to_bitmask() | (eq0b.to_bitmask() << 32u64);
+          break;
+        }
+        pos = pos + 64;
+      }
+      if mask == 0u64 {
+        break;
+      }
+      while mask != 0u64 {
+        let tz = mask.trailing_zeros() as i32;
+        let cand = pos + tz;
+        if matches_at_exact(hay, cand, &lit) {
+          return PrefilterHit {
+            start : cand, end : cand + m
+          };
+        }
+        mask = mask & (mask - 1u64);
+      }
+      pos = pos + 64;
+    }
+    while pos + 32 + max_off <= n && pos + 31 <= last_start {
+      let eq = (hay.lanes32(pos + o0) == v_b0) & (hay.lanes32(pos + o1) == v_b1);
+      let mut mask = eq.to_bitmask();
+      while mask != 0u64 {
+        let tz = mask.trailing_zeros() as i32;
+        let cand = pos + tz;
+        if matches_at_exact(hay, cand, &lit) {
+          return PrefilterHit {
+            start : cand, end : cand + m
+          };
+        }
+        mask = mask & (mask - 1u64);
+      }
+      pos = pos + 32;
+    }
+    while pos <= last_start {
+      if hay[pos + o0] == b0 && hay[pos + o1] == b1 && matches_at_exact(hay, pos, &lit) {
+        return PrefilterHit {
+          start : pos, end : pos + m
+        };
+      }
+      pos = pos + 1;
+    }
+    return PrefilterHit {
+      start : -1, end : -1
+    };
+  }
+
+  /// 64-byte unrolled AVX2 rare-byte pair search for an ASCII case-insensitive literal (len >= 2).
+  /// Zero-call inner SIMD loop keeps all 4 YMM constants in registers with zero stack reloads.
+  fn find_lit_icase(self : &Prefilter, hay : &Slice<u8>, from : i32) -> PrefilterHit {
+    let n = hay.len();
+    let lit = self.lit.as_slice_all();
+    let m = lit.len();
+    if m == 0 || from + m > n {
+      return PrefilterHit {
+        start : -1, end : -1
+      };
+    }
+    let last_start = n - m;
+    let o0 = self.off0;
+    let o1 = self.off1;
+    let b0 = self.b0;
+    let b1 = self.b1;
+    let f0 = self.fold0;
+    let f1 = self.fold1;
+    let max_off = if o0 > o1 {
+      o0
+    } else {
+      o1
+    };
+    let v_b0 : <32 x u8> = splat(b0);
+    let v_b1 : <32 x u8> = splat(b1);
+    let v_f0 : <32 x u8> = splat(f0);
+    let v_f1 : <32 x u8> = splat(f1);
+    let mut lim64 = n - 64 - max_off;
+    if last_start - 63 < lim64 {
+      lim64 = last_start - 63;
+    }
+    let mut pos = from;
+    while pos <= lim64 {
+      let mut mask : u64 = 0u64;
+      while pos <= lim64 {
+        let eq0a = ((hay.lanes32(pos + o0) | v_f0) == v_b0) & ((hay.lanes32(pos + o1) | v_f1) == v_b1);
+        let eq0b = ((hay.lanes32(pos + 32 + o0) | v_f0) == v_b0) & ((hay.lanes32(pos + 32 + o1) | v_f1) == v_b1);
+        if (eq0a | eq0b).any() {
+          mask = eq0a.to_bitmask() | (eq0b.to_bitmask() << 32u64);
+          break;
+        }
+        pos = pos + 64;
+      }
+      if mask == 0u64 {
+        break;
+      }
+      while mask != 0u64 {
+        let tz = mask.trailing_zeros() as i32;
+        let cand = pos + tz;
+        if matches_at_icase(hay, cand, &lit) {
+          return PrefilterHit {
+            start : cand, end : cand + m
+          };
+        }
+        mask = mask & (mask - 1u64);
+      }
+      pos = pos + 64;
+    }
+    while pos + 32 + max_off <= n && pos + 31 <= last_start {
+      let eq = ((hay.lanes32(pos + o0) | v_f0) == v_b0) & ((hay.lanes32(pos + o1) | v_f1) == v_b1);
+      let mut mask = eq.to_bitmask();
+      while mask != 0u64 {
+        let tz = mask.trailing_zeros() as i32;
+        let cand = pos + tz;
+        if matches_at_icase(hay, cand, &lit) {
+          return PrefilterHit {
+            start : cand, end : cand + m
+          };
+        }
+        mask = mask & (mask - 1u64);
+      }
+      pos = pos + 32;
+    }
+    while pos <= last_start {
+      if (hay[pos + o0] | f0) == b0 && (hay[pos + o1] | f1) == b1 && matches_at_icase(hay, pos, &lit) {
+        return PrefilterHit {
+          start : pos, end : pos + m
+        };
+      }
+      pos = pos + 1;
+    }
+    return PrefilterHit {
+      start : -1, end : -1
+    };
+  }
+
+  /// Verify Teddy candidate at `cand` using `bucket_mask` (bits 0..7).
+  fn verify_teddy_at(self : &Prefilter, hay : &Slice<u8>, cand : i32, bucket_mask : u8) -> i32 {
+    let n = hay.len();
+    let data = self.lits.data.as_slice_all();
+    let icase = self.lits.icase;
+    let mut best_end = -1;
+    let mut b = 0;
+    let mut bm = bucket_mask;
+    while bm != 0u8 {
+      if (bm & 1u8) != 0u8 {
+        let s = self.lits.bucket_starts.get(b);
+        let e = self.lits.bucket_ends.get(b);
+        let mut j = s;
+        while j < e {
+          let lit_idx = self.lits.bucket_lits.get(j);
+          let off = self.lits.offsets.get(lit_idx);
+          let len = self.lits.lengths.get(lit_idx);
+          if cand + len <= n {
+            let needle = data.slice(off, off + len);
+            let ok = if icase {
+              matches_at_icase(hay, cand, &needle)
+            } else {
+              matches_at_exact(hay, cand, &needle)
+            };
+            if ok {
+              let end_at = cand + len;
+              if best_end < 0 || end_at > best_end {
+                best_end = end_at;
+              }
+            }
+          }
+          j = j + 1;
+        }
+      }
+      bm = bm >> 1u8;
+      b = b + 1;
+    }
+    return best_end;
+  }
+
+  /// Zero-copy 3-byte Rare-Offset Slim Teddy (`lookup_or_zero` / `pshufb`), unrolled 32B/iter.
+  /// Inner SIMD loop has zero function calls so all 6 nibble tables stay pinned in XMM registers!
+  fn find_teddy3(self : &Prefilter, hay : &Slice<u8>, from : i32) -> PrefilterHit {
+    let n = hay.len();
+    let min_len = self.lits.min_len;
+    if from + min_len > n {
+      return PrefilterHit {
+        start : -1, end : -1
+      };
+    }
+    let last_start = n - min_len;
+    let t0 = self.off0;
+    let t1 = self.off1;
+    let t2 = self.off2;
+    let mut max_off = if t0 > t1 {
+      t0
+    } else {
+      t1
+    };
+    if t2 > max_off {
+      max_off = t2;
+    }
+    let lo0 = self.lo0;
+    let hi0 = self.hi0;
+    let lo1 = self.lo1;
+    let hi1 = self.hi1;
+    let lo2 = self.lo2;
+    let hi2 = self.hi2;
+    let mask_0f : <16 x u8> = splat(15u8);
+    let shift_4 : <16 x u8> = splat(4u8);
+    let zero16 : <16 x u8> = splat(0u8);
+    let mut lim32 = n - 32 - max_off;
+    if last_start - 31 < lim32 {
+      lim32 = last_start - 31;
+    }
+    let mut pos = from;
+    while pos <= lim32 {
+      let mut bits : u64 = 0u64;
+      while pos <= lim32 {
+        let c0a = hay.lanes16(pos + t0);
+        let c1a = hay.lanes16(pos + t1);
+        let c2a = hay.lanes16(pos + t2);
+        let ra = lo0.lookup_or_zero(c0a & mask_0f) & hi0.lookup_or_zero(c0a >> shift_4)
+        & lo1.lookup_or_zero(c1a & mask_0f) & hi1.lookup_or_zero(c1a >> shift_4)
+        & lo2.lookup_or_zero(c2a & mask_0f) & hi2.lookup_or_zero(c2a >> shift_4);
+        let c0b = hay.lanes16(pos + 16 + t0);
+        let c1b = hay.lanes16(pos + 16 + t1);
+        let c2b = hay.lanes16(pos + 16 + t2);
+        let rb = lo0.lookup_or_zero(c0b & mask_0f) & hi0.lookup_or_zero(c0b >> shift_4)
+        & lo1.lookup_or_zero(c1b & mask_0f) & hi1.lookup_or_zero(c1b >> shift_4)
+        & lo2.lookup_or_zero(c2b & mask_0f) & hi2.lookup_or_zero(c2b >> shift_4);
+        if ((ra | rb) != zero16).any() {
+          bits = (ra != zero16).to_bitmask() | ((rb != zero16).to_bitmask() << 16u64);
+          break;
+        }
+        pos = pos + 32;
+      }
+      if bits == 0u64 {
+        break;
+      }
+      while bits != 0u64 {
+        let tz = bits.trailing_zeros() as i32;
+        let cand = pos + tz;
+        let b0 = hay[cand + t0];
+        let b1 = hay[cand + t1];
+        let b2 = hay[cand + t2];
+        let bmask = self.lo0_arr.get((b0 & 15u8) as i32) & self.hi0_arr.get((b0 >> 4u8) as i32)
+        & self.lo1_arr.get((b1 & 15u8) as i32) & self.hi1_arr.get((b1 >> 4u8) as i32)
+        & self.lo2_arr.get((b2 & 15u8) as i32) & self.hi2_arr.get((b2 >> 4u8) as i32);
+        if bmask != 0u8 {
+          let hit_end = self.verify_teddy_at(hay, cand, bmask);
+          if hit_end >= 0 {
+            return PrefilterHit {
+              start : cand, end : hit_end
+            };
+          }
+        }
+        bits = bits & (bits - 1u64);
+      }
+      pos = pos + 32;
+    }
+    while pos + 16 + max_off <= n && pos + 15 <= last_start {
+      let c0 = hay.lanes16(pos + t0);
+      let c1 = hay.lanes16(pos + t1);
+      let c2 = hay.lanes16(pos + t2);
+      let r = lo0.lookup_or_zero(c0 & mask_0f) & hi0.lookup_or_zero(c0 >> shift_4)
+      & lo1.lookup_or_zero(c1 & mask_0f) & hi1.lookup_or_zero(c1 >> shift_4)
+      & lo2.lookup_or_zero(c2 & mask_0f) & hi2.lookup_or_zero(c2 >> shift_4);
+      let mut bits = (r != zero16).to_bitmask();
+      while bits != 0u64 {
+        let tz = bits.trailing_zeros() as i32;
+        let cand = pos + tz;
+        let b0 = hay[cand + t0];
+        let b1 = hay[cand + t1];
+        let b2 = hay[cand + t2];
+        let bmask = self.lo0_arr.get((b0 & 15u8) as i32) & self.hi0_arr.get((b0 >> 4u8) as i32)
+        & self.lo1_arr.get((b1 & 15u8) as i32) & self.hi1_arr.get((b1 >> 4u8) as i32)
+        & self.lo2_arr.get((b2 & 15u8) as i32) & self.hi2_arr.get((b2 >> 4u8) as i32);
+        if bmask != 0u8 {
+          let hit_end = self.verify_teddy_at(hay, cand, bmask);
+          if hit_end >= 0 {
+            return PrefilterHit {
+              start : cand, end : hit_end
+            };
+          }
+        }
+        bits = bits & (bits - 1u64);
+      }
+      pos = pos + 16;
+    }
+    while pos <= last_start {
+      let b0 = hay[pos + t0];
+      let b1 = hay[pos + t1];
+      let b2 = hay[pos + t2];
+      let bmask = self.lo0_arr.get((b0 & 15u8) as i32) & self.hi0_arr.get((b0 >> 4u8) as i32)
+      & self.lo1_arr.get((b1 & 15u8) as i32) & self.hi1_arr.get((b1 >> 4u8) as i32)
+      & self.lo2_arr.get((b2 & 15u8) as i32) & self.hi2_arr.get((b2 >> 4u8) as i32);
+      if bmask != 0u8 {
+        let hit_end = self.verify_teddy_at(hay, pos, bmask);
+        if hit_end >= 0 {
+          return PrefilterHit {
+            start : pos, end : hit_end
+          };
+        }
+      }
+      pos = pos + 1;
+    }
+    return PrefilterHit {
+      start : -1, end : -1
+    };
+  }
+
+  /// Zero-copy 2-byte Rare-Offset Slim Teddy (`lookup_or_zero` / `pshufb`), unrolled 32B/iter.
+  fn find_teddy2(self : &Prefilter, hay : &Slice<u8>, from : i32) -> PrefilterHit {
+    let n = hay.len();
+    let min_len = self.lits.min_len;
+    if from + min_len > n {
+      return PrefilterHit {
+        start : -1, end : -1
+      };
+    }
+    let last_start = n - min_len;
+    let t0 = self.off0;
+    let t1 = self.off1;
+    let max_off = if t0 > t1 {
+      t0
+    } else {
+      t1
+    };
+    let lo0 = self.lo0;
+    let hi0 = self.hi0;
+    let lo1 = self.lo1;
+    let hi1 = self.hi1;
+    let mask_0f : <16 x u8> = splat(15u8);
+    let shift_4 : <16 x u8> = splat(4u8);
+    let zero16 : <16 x u8> = splat(0u8);
+    let mut lim32 = n - 32 - max_off;
+    if last_start - 31 < lim32 {
+      lim32 = last_start - 31;
+    }
+    let mut pos = from;
+    while pos <= lim32 {
+      let mut bits : u64 = 0u64;
+      while pos <= lim32 {
+        let c0a = hay.lanes16(pos + t0);
+        let c1a = hay.lanes16(pos + t1);
+        let ra = lo0.lookup_or_zero(c0a & mask_0f) & hi0.lookup_or_zero(c0a >> shift_4)
+        & lo1.lookup_or_zero(c1a & mask_0f) & hi1.lookup_or_zero(c1a >> shift_4);
+        let c0b = hay.lanes16(pos + 16 + t0);
+        let c1b = hay.lanes16(pos + 16 + t1);
+        let rb = lo0.lookup_or_zero(c0b & mask_0f) & hi0.lookup_or_zero(c0b >> shift_4)
+        & lo1.lookup_or_zero(c1b & mask_0f) & hi1.lookup_or_zero(c1b >> shift_4);
+        if ((ra | rb) != zero16).any() {
+          bits = (ra != zero16).to_bitmask() | ((rb != zero16).to_bitmask() << 16u64);
+          break;
+        }
+        pos = pos + 32;
+      }
+      if bits == 0u64 {
+        break;
+      }
+      while bits != 0u64 {
+        let tz = bits.trailing_zeros() as i32;
+        let cand = pos + tz;
+        let b0 = hay[cand + t0];
+        let b1 = hay[cand + t1];
+        let bmask = self.lo0_arr.get((b0 & 15u8) as i32) & self.hi0_arr.get((b0 >> 4u8) as i32)
+        & self.lo1_arr.get((b1 & 15u8) as i32) & self.hi1_arr.get((b1 >> 4u8) as i32);
+        let hit_end = self.verify_teddy_at(hay, cand, bmask);
+        if hit_end >= 0 {
+          return PrefilterHit {
+            start : cand, end : hit_end
+          };
+        }
+        bits = bits & (bits - 1u64);
+      }
+      pos = pos + 32;
+    }
+    while pos + 16 + max_off <= n && pos + 15 <= last_start {
+      let c0 = hay.lanes16(pos + t0);
+      let c1 = hay.lanes16(pos + t1);
+      let r = lo0.lookup_or_zero(c0 & mask_0f) & hi0.lookup_or_zero(c0 >> shift_4)
+      & lo1.lookup_or_zero(c1 & mask_0f) & hi1.lookup_or_zero(c1 >> shift_4);
+      let mut bits = (r != zero16).to_bitmask();
+      while bits != 0u64 {
+        let tz = bits.trailing_zeros() as i32;
+        let cand = pos + tz;
+        let b0 = hay[cand + t0];
+        let b1 = hay[cand + t1];
+        let bmask = self.lo0_arr.get((b0 & 15u8) as i32) & self.hi0_arr.get((b0 >> 4u8) as i32)
+        & self.lo1_arr.get((b1 & 15u8) as i32) & self.hi1_arr.get((b1 >> 4u8) as i32);
+        let hit_end = self.verify_teddy_at(hay, cand, bmask);
+        if hit_end >= 0 {
+          return PrefilterHit {
+            start : cand, end : hit_end
+          };
+        }
+        bits = bits & (bits - 1u64);
+      }
+      pos = pos + 16;
+    }
+    while pos <= last_start {
+      let b0 = hay[pos + t0];
+      let b1 = hay[pos + t1];
+      let bmask = self.lo0_arr.get((b0 & 15u8) as i32) & self.hi0_arr.get((b0 >> 4u8) as i32)
+      & self.lo1_arr.get((b1 & 15u8) as i32) & self.hi1_arr.get((b1 >> 4u8) as i32);
+      if bmask != 0u8 {
+        let hit_end = self.verify_teddy_at(hay, pos, bmask);
+        if hit_end >= 0 {
+          return PrefilterHit {
+            start : pos, end : hit_end
+          };
+        }
+      }
+      pos = pos + 1;
+    }
+    return PrefilterHit {
+      start : -1, end : -1
+    };
+  }
+
+  /// Zero-copy 1-byte Slim Teddy (`lookup_or_zero` / `pshufb`), unrolled 32 bytes per iteration.
+  fn find_teddy1(self : &Prefilter, hay : &Slice<u8>, from : i32) -> PrefilterHit {
+    let n = hay.len();
+    let min_len = self.lits.min_len;
+    if from + min_len > n {
+      return PrefilterHit {
+        start : -1, end : -1
+      };
+    }
+    let last_start = n - min_len;
+    let lo0 = self.lo0;
+    let hi0 = self.hi0;
+    let mask_0f : <16 x u8> = splat(15u8);
+    let shift_4 : <16 x u8> = splat(4u8);
+    let zero16 : <16 x u8> = splat(0u8);
+    let mut pos = from;
+    while pos + 32 <= n && pos + 31 <= last_start {
+      let ca = hay.lanes16(pos);
+      let ra = lo0.lookup_or_zero(ca & mask_0f) & hi0.lookup_or_zero(ca >> shift_4);
+      let cb = hay.lanes16(pos + 16);
+      let rb = lo0.lookup_or_zero(cb & mask_0f) & hi0.lookup_or_zero(cb >> shift_4);
+      if ((ra | rb) != zero16).any() {
+        let mut bits = (ra != zero16).to_bitmask() | ((rb != zero16).to_bitmask() << 16u64);
+        while bits != 0u64 {
+          let tz = bits.trailing_zeros() as i32;
+          let cand = pos + tz;
+          let b0 = hay[cand];
+          let bmask = self.lo0_arr.get((b0 & 15u8) as i32) & self.hi0_arr.get((b0 >> 4u8) as i32);
+          let hit_end = self.verify_teddy_at(hay, cand, bmask);
+          if hit_end >= 0 {
+            return PrefilterHit {
+              start : cand, end : hit_end
+            };
+          }
+          bits = bits & (bits - 1u64);
+        }
+      }
+      pos = pos + 32;
+    }
+    while pos <= last_start {
+      let b0 = hay[pos];
+      let bmask = self.lo0_arr.get((b0 & 15u8) as i32) & self.hi0_arr.get((b0 >> 4u8) as i32);
+      if bmask != 0u8 {
+        let hit_end = self.verify_teddy_at(hay, pos, bmask);
+        if hit_end >= 0 {
+          return PrefilterHit {
+            start : pos, end : hit_end
+          };
+        }
+      }
+      pos = pos + 1;
+    }
+    return PrefilterHit {
+      start : -1, end : -1
+    };
+  }
+
+  /// Arbitrary 256-byte character class scan via 16-byte SIMD nibble lookup.
+  fn find_class_bitmap(self : &Prefilter, hay : &Slice<u8>, from : i32) -> i32 {
+    let n = hay.len();
+    let lo0 = self.lo0;
+    let hi0 = self.hi0;
+    let lo1 = self.lo1;
+    let hi1 = self.hi1;
+    let mask_0f : <16 x u8> = splat(15u8);
+    let shift_4 : <16 x u8> = splat(4u8);
+    let zero16 : <16 x u8> = splat(0u8);
+    let mut pos = from;
+    while pos + 32 <= n {
+      let ca = hay.lanes16(pos);
+      let la = ca & mask_0f;
+      let ha = ca >> shift_4;
+      let ra = (lo0.lookup_or_zero(la) & hi0.lookup_or_zero(ha))
+      | (lo1.lookup_or_zero(la) & hi1.lookup_or_zero(ha));
+      let cb = hay.lanes16(pos + 16);
+      let lb = cb & mask_0f;
+      let hb = cb >> shift_4;
+      let rb = (lo0.lookup_or_zero(lb) & hi0.lookup_or_zero(hb))
+      | (lo1.lookup_or_zero(lb) & hi1.lookup_or_zero(hb));
+      if ((ra | rb) != zero16).any() {
+        let bits = (ra != zero16).to_bitmask() | ((rb != zero16).to_bitmask() << 16u64);
+        return pos + (bits.trailing_zeros() as i32);
+      }
+      pos = pos + 32;
+    }
+    while pos < n {
+      if self.class_table.get(hay[pos] as i32) != 0u8 {
+        return pos;
+      }
+      pos = pos + 1;
+    }
+    return -1;
+  }
+
+  /// 64-byte SIMD contextual byte scan: `hay[pos] == b0 && hay[pos-1] in [p_lo..=p_hi] && hay[pos+1] in [n_lo..=n_hi]`.
+  fn find_byte_ctx_both_range(self : &Prefilter, hay : &Slice<u8>, from : i32) -> i32 {
+    let n = hay.len();
+    let mut pos = if from < 1 {
+      1
+    } else {
+      from
+    };
+    if pos + 1 >= n {
+      return -1;
+    }
+    let b0 = self.b0;
+    let p_lo = self.p_lo;
+    let p_hi = self.p_hi;
+    let n_lo = self.n_lo;
+    let n_hi = self.n_hi;
+    let vb : <64 x u8> = splat(b0);
+    let vplo : <64 x u8> = splat(p_lo);
+    let vphi : <64 x u8> = splat(p_hi);
+    let vnlo : <64 x u8> = splat(n_lo);
+    let vnhi : <64 x u8> = splat(n_hi);
+    while pos + 65 <= n {
+      let cur = hay.lanes64(pos);
+      let prev = hay.lanes64(pos - 1);
+      let next = hay.lanes64(pos + 1);
+      let eq = (cur == vb) & (prev >= vplo) & (prev <= vphi) & (next >= vnlo) & (next <= vnhi);
+      if eq.any() {
+        return pos + (eq.to_bitmask().trailing_zeros() as i32);
+      }
+      pos = pos + 64;
+    }
+    while pos + 1 < n {
+      if hay[pos] == b0 {
+        let pb = hay[pos - 1];
+        let nb = hay[pos + 1];
+        if pb >= p_lo && pb <= p_hi && nb >= n_lo && nb <= n_hi {
+          return pos;
+        }
+      }
+      pos = pos + 1;
+    }
+    return -1;
+  }
+
+  /// 64-byte SIMD contextual byte scan with prev range `[p_lo..=p_hi]` and optional `next_bm`.
+  fn find_byte_ctx_prev_range(self : &Prefilter, hay : &Slice<u8>, from : i32) -> i32 {
+    let n = hay.len();
+    let has_next = self.has_next_bm;
+    let last_end = if has_next {
+      n - 1
+    } else {
+      n
+    };
+    let mut pos = if from < 1 {
+      1
+    } else {
+      from
+    };
+    if pos >= last_end {
+      return -1;
+    }
+    let b0 = self.b0;
+    let p_lo = self.p_lo;
+    let p_hi = self.p_hi;
+    let vb : <64 x u8> = splat(b0);
+    let vplo : <64 x u8> = splat(p_lo);
+    let vphi : <64 x u8> = splat(p_hi);
+    while pos + 64 <= last_end {
+      let cur = hay.lanes64(pos);
+      let prev = hay.lanes64(pos - 1);
+      let eq = (cur == vb) & (prev >= vplo) & (prev <= vphi);
+      if eq.any() {
+        if !has_next {
+          return pos + (eq.to_bitmask().trailing_zeros() as i32);
+        }
+        let mut bits = eq.to_bitmask();
+        while bits != 0u64 {
+          let cand = pos + (bits.trailing_zeros() as i32);
+          if self.next_bm.get(hay[cand + 1] as i32) != 0u8 {
+            return cand;
+          }
+          bits = bits & (bits - 1u64);
+        }
+      }
+      pos = pos + 64;
+    }
+    while pos < last_end {
+      if hay[pos] == b0 {
+        let pb = hay[pos - 1];
+        if pb >= p_lo && pb <= p_hi && (!has_next || self.next_bm.get(hay[pos + 1] as i32) != 0u8) {
+          return pos;
+        }
+      }
+      pos = pos + 1;
+    }
+    return -1;
+  }
+
+  /// 64-byte SIMD contextual byte scan with next range `[n_lo..=n_hi]` and optional `prev_bm`.
+  fn find_byte_ctx_next_range(self : &Prefilter, hay : &Slice<u8>, from : i32) -> i32 {
+    let n = hay.len();
+    let has_prev = self.has_prev_bm;
+    let mut pos = if has_prev && from < 1 {
+      1
+    } else {
+      from
+    };
+    if pos + 1 >= n {
+      return -1;
+    }
+    let b0 = self.b0;
+    let n_lo = self.n_lo;
+    let n_hi = self.n_hi;
+    let vb : <64 x u8> = splat(b0);
+    let vnlo : <64 x u8> = splat(n_lo);
+    let vnhi : <64 x u8> = splat(n_hi);
+    while pos + 65 <= n {
+      let cur = hay.lanes64(pos);
+      let next = hay.lanes64(pos + 1);
+      let eq = (cur == vb) & (next >= vnlo) & (next <= vnhi);
+      if eq.any() {
+        if !has_prev {
+          return pos + (eq.to_bitmask().trailing_zeros() as i32);
+        }
+        let mut bits = eq.to_bitmask();
+        while bits != 0u64 {
+          let cand = pos + (bits.trailing_zeros() as i32);
+          if self.prev_bm.get(hay[cand - 1] as i32) != 0u8 {
+            return cand;
+          }
+          bits = bits & (bits - 1u64);
+        }
+      }
+      pos = pos + 64;
+    }
+    while pos + 1 < n {
+      if hay[pos] == b0 {
+        let nb = hay[pos + 1];
+        if nb >= n_lo && nb <= n_hi && (!has_prev || self.prev_bm.get(hay[pos - 1] as i32) != 0u8) {
+          return pos;
+        }
+      }
+      pos = pos + 1;
+    }
+    return -1;
+  }
+
+  /// 64-byte SIMD contextual byte scan with general 256-byte `prev_bm` / `next_bm` tables.
+  fn find_byte_ctx_bm(self : &Prefilter, hay : &Slice<u8>, from : i32) -> i32 {
+    let n = hay.len();
+    let has_prev = self.has_prev_bm;
+    let has_next = self.has_next_bm;
+    let last_end = if has_next {
+      n - 1
+    } else {
+      n
+    };
+    let mut pos = if has_prev && from < 1 {
+      1
+    } else {
+      from
+    };
+    if pos >= last_end {
+      return -1;
+    }
+    let b0 = self.b0;
+    let vb : <64 x u8> = splat(b0);
+    while pos + 64 <= last_end {
+      let eq = hay.lanes64(pos) == vb;
+      if eq.any() {
+        let mut bits = eq.to_bitmask();
+        while bits != 0u64 {
+          let cand = pos + (bits.trailing_zeros() as i32);
+          let ok_p = !has_prev || self.prev_bm.get(hay[cand - 1] as i32) != 0u8;
+          let ok_n = !has_next || self.next_bm.get(hay[cand + 1] as i32) != 0u8;
+          if ok_p && ok_n {
+            return cand;
+          }
+          bits = bits & (bits - 1u64);
+        }
+      }
+      pos = pos + 64;
+    }
+    while pos < last_end {
+      if hay[pos] == b0 {
+        let ok_p = !has_prev || self.prev_bm.get(hay[pos - 1] as i32) != 0u8;
+        let ok_n = !has_next || self.next_bm.get(hay[pos + 1] as i32) != 0u8;
+        if ok_p && ok_n {
+          return pos;
+        }
+      }
+      pos = pos + 1;
+    }
+    return -1;
+  }
+}
+
+/// Check if a 256-byte membership bitmap consists of a single contiguous byte range `[lo..=hi]`.
+fn bitmap_single_range(bm : &Vec<u8>) -> (bool, u8, u8) {
+  let mut ranges = 0;
+  let mut lo = 0u8;
+  let mut hi = 0u8;
+  let mut in_run = false;
+  for i in 0..256 {
+    let is_set = bm.get(i) != 0u8;
+    if is_set && !in_run {
+      in_run = true;
+      ranges = ranges + 1;
+      if ranges == 1 {
+        lo = i as u8;
+        hi = i as u8;
+      } else {
+        return (false, 0u8, 0u8);
+      }
+    } else if is_set && in_run {
+      hi = i as u8;
+    } else {
+      in_run = false;
+    }
+  }
+  return (ranges == 1, lo, hi);
+}
+
+/// 64-byte SIMD memchr2.
+pub fn find_byte2(hay : &Slice<u8>, b0 : u8, b1 : u8, from : i32) -> i32 {
+  let n = hay.len();
+  let mut pos = from;
+  let v0 : <64 x u8> = splat(b0);
+  let v1 : <64 x u8> = splat(b1);
+  while pos + 64 <= n {
+    let chunk = hay.lanes64(pos);
+    let eq = (chunk == v0) | (chunk == v1);
+    if eq.any() {
+      return pos + (eq.to_bitmask().trailing_zeros() as i32);
+    }
+    pos = pos + 64;
+  }
+  while pos < n {
+    let b = hay[pos];
+    if b == b0 || b == b1 {
+      return pos;
+    }
+    pos = pos + 1;
+  }
+  return -1;
+}
+
+/// 64-byte SIMD memchr3.
+pub fn find_byte3(hay : &Slice<u8>, b0 : u8, b1 : u8, b2 : u8, from : i32) -> i32 {
+  let n = hay.len();
+  let mut pos = from;
+  let v0 : <64 x u8> = splat(b0);
+  let v1 : <64 x u8> = splat(b1);
+  let v2 : <64 x u8> = splat(b2);
+  while pos + 64 <= n {
+    let chunk = hay.lanes64(pos);
+    let eq = (chunk == v0) | (chunk == v1) | (chunk == v2);
+    if eq.any() {
+      return pos + (eq.to_bitmask().trailing_zeros() as i32);
+    }
+    pos = pos + 64;
+  }
+  while pos < n {
+    let b = hay[pos];
+    if b == b0 || b == b1 || b == b2 {
+      return pos;
+    }
+    pos = pos + 1;
+  }
+  return -1;
+}
+
+/// 64-byte SIMD contiguous range scan `[lo..=hi]`.
+pub fn find_range1(hay : &Slice<u8>, lo : u8, hi : u8, from : i32) -> i32 {
+  let n = hay.len();
+  let mut pos = from;
+  let vlo : <64 x u8> = splat(lo);
+  let vhi : <64 x u8> = splat(hi);
+  while pos + 64 <= n {
+    let chunk = hay.lanes64(pos);
+    let eq = (chunk >= vlo) & (chunk <= vhi);
+    if eq.any() {
+      return pos + (eq.to_bitmask().trailing_zeros() as i32);
+    }
+    pos = pos + 64;
+  }
+  while pos < n {
+    let b = hay[pos];
+    if b >= lo && b <= hi {
+      return pos;
+    }
+    pos = pos + 1;
+  }
+  return -1;
+}
+
+/// 64-byte SIMD dual-range scan `[lo0..=hi0] | [lo1..=hi1]`.
+pub fn find_range2(hay : &Slice<u8>, lo0 : u8, hi0 : u8, lo1 : u8, hi1 : u8, from : i32) -> i32 {
+  let n = hay.len();
+  let mut pos = from;
+  let vlo0 : <64 x u8> = splat(lo0);
+  let vhi0 : <64 x u8> = splat(hi0);
+  let vlo1 : <64 x u8> = splat(lo1);
+  let vhi1 : <64 x u8> = splat(hi1);
+  while pos + 64 <= n {
+    let chunk = hay.lanes64(pos);
+    let eq = ((chunk >= vlo0) & (chunk <= vhi0)) | ((chunk >= vlo1) & (chunk <= vhi1));
+    if eq.any() {
+      return pos + (eq.to_bitmask().trailing_zeros() as i32);
+    }
+    pos = pos + 64;
+  }
+  while pos < n {
+    let b = hay[pos];
+    if (b >= lo0 && b <= hi0) || (b >= lo1 && b <= hi1) {
+      return pos;
+    }
+    pos = pos + 1;
+  }
+  return -1;
+}

@@ -1,0 +1,96 @@
+//===- test_regex.vx - Unit tests for vx_grep regex engine ---------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+import core::result;
+import core::slice;
+import std::string;
+import std::vec;
+import vx_grep::regex_engine;
+
+fn compile_one(pat : String, fixed : bool, icase : bool, word : bool, line : bool) -> CompiledRegex {
+  let mut pats = Vec<Vec<u8>>::new();
+  pats.push(pat.to_bytes());
+  return CompiledRegex::compile(&pats, fixed, icase, word, line).unwrap();
+}
+
+fn check_match(re : &CompiledRegex, cache : &mut RegexCache, text : String, expect : bool) -> void {
+  let v = text.to_bytes();
+  let sl = v.as_slice_all();
+  let got = re.is_match_line(&sl, cache);
+  assert(got == expect, "regex is_match_line mismatch");
+}
+
+fn check_span(re : &CompiledRegex, cache : &mut RegexCache, text : String, exp_s : i32, exp_e : i32) -> void {
+  let v = text.to_bytes();
+  let sl = v.as_slice_all();
+  let sp = re.find_in_line(&sl, 0, cache);
+  assert(sp.start == exp_s && sp.end == exp_e, "regex find_in_line span mismatch");
+}
+
+fn main() -> i32 {
+  // 1. Literal & case-insensitive
+  let re1 = compile_one(String::from_literal("Hello"), false, true, false, false);
+  let mut c1 = RegexCache::new(&re1);
+  assert(re1.is_pure_prefilter(), "expected pure prefilter for literal");
+  check_match(&re1, &mut c1, String::from_literal("say hElLo world"), true);
+  check_match(&re1, &mut c1, String::from_literal("say world"), false);
+
+  // 2. Alternation Teddy
+  let re2 = compile_one(String::from_literal("alpha|beta|gamma"), false, false, false, false);
+  let mut c2 = RegexCache::new(&re2);
+  assert(re2.is_pure_prefilter(), "expected pure prefilter for literal alternation");
+  check_match(&re2, &mut c2, String::from_literal("xyz beta 123"), true);
+  check_match(&re2, &mut c2, String::from_literal("xyz delta 123"), false);
+
+  // 3. Anchors ^ and $
+  let re3 = compile_one(String::from_literal("^fn\\s+[a-z_]+\\("), false, false, false, false);
+  let mut c3 = RegexCache::new(&re3);
+  check_match(&re3, &mut c3, String::from_literal("fn main()"), true);
+  check_match(&re3, &mut c3, String::from_literal("  fn main()"), false);
+  check_span(&re3, &mut c3, String::from_literal("fn hello_world()"), 0, 15);
+
+  // 4. Word boundaries \b
+  let re4 = compile_one(String::from_literal("\\bfoo\\w*\\b"), false, false, false, false);
+  let mut c4 = RegexCache::new(&re4);
+  check_match(&re4, &mut c4, String::from_literal("bar foo_123 baz"), true);
+  check_match(&re4, &mut c4, String::from_literal("bar xfoo baz"), false);
+  check_span(&re4, &mut c4, String::from_literal("bar foo_123 baz"), 4, 11);
+
+  // 5. Inner literal prefilter extraction
+  let re5 = compile_one(String::from_literal("[a-z]+_handler\\([0-9]{2,4}\\)"), false, false, false, false);
+  let mut c5 = RegexCache::new(&re5);
+  assert(re5.prefilter.is_active(), "expected inner literal prefilter");
+  check_match(&re5, &mut c5, String::from_literal("call my_handler(42) ok"), true);
+  check_match(&re5, &mut c5, String::from_literal("call my_handler(7) ok"), false);
+  check_span(&re5, &mut c5, String::from_literal("call my_handler(42) ok"), 5, 19);
+
+  // 6. Lazy vs greedy quantifiers in PikeVM
+  let re6 = compile_one(String::from_literal("a.*?b"), false, false, false, false);
+  let mut c6 = RegexCache::new(&re6);
+  check_span(&re6, &mut c6, String::from_literal("xx a1b2b yy"), 3, 6);
+
+  let re7 = compile_one(String::from_literal("a.*b"), false, false, false, false);
+  let mut c7 = RegexCache::new(&re7);
+  check_span(&re7, &mut c7, String::from_literal("xx a1b2b yy"), 3, 8);
+
+  // 7. Word flag -w on literal
+  let re8 = compile_one(String::from_literal("foo"), true, false, true, false);
+  let mut c8 = RegexCache::new(&re8);
+  check_match(&re8, &mut c8, String::from_literal("a foo b"), true);
+  check_match(&re8, &mut c8, String::from_literal("foobar"), false);
+  check_match(&re8, &mut c8, String::from_literal("foo"), true);
+
+  // 8. End-of-line anchor $
+  let re9 = compile_one(String::from_literal("end$"), false, false, false, false);
+  let mut c9 = RegexCache::new(&re9);
+  check_match(&re9, &mut c9, String::from_literal("the end"), true);
+  check_match(&re9, &mut c9, String::from_literal("the end!"), false);
+
+  println!("test_regex OK");
+  return 0;
+}

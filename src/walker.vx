@@ -1,0 +1,1686 @@
+//===- walker.vx - Lock-free work-stealing directory & file walker -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// Pure safe Vx (0 unsafe blocks) parallel directory walker:
+//   - Direct `getdents64` (no redundant `lseek`) + single-FFI `openat+read+close` for small files
+//   - `Arc<IgnoreRules>` copy-on-write ignore stacks (zero copy when a dir has no .gitignore)
+//   - 100% lock-free `--sort none` work stealing via `std::sync::work_queue` (zero Mutex!)
+//   - Thread-local LIFO execution while peers are busy (zero queue traffic, zero cross-thread
+//     malloc arena contention, zero per-dir atomics via `in_flight == Q + B` token accounting!)
+//   - Demand-driven stealing from the BOTTOM of `local_stack` (shallowest largest subtrees!) and
+//     mid-directory splitting of large flat directories (>= 64 remaining files) whenever a peer
+//     goes idle (`sleeping_mask != 0`)
+//   - Multi-level BFS root pre-expansion so all workers start saturated at t=0
+//   - Per-worker 64-byte-padded wake words + atomic `sleeping_mask` (zero thundering herds!)
+
+import core::option;
+import core::result;
+import core::slice;
+import core::sync::atomic;
+import std::fs;
+import std::io;
+import std::string;
+import std::sync::arc;
+import std::sync::channel;
+import std::sync::mutex;
+import std::sync::wait;
+import std::sync::work_queue;
+import std::vec;
+import vx_grep::bytes;
+import vx_grep::cli;
+import vx_grep::glob;
+import vx_grep::regex_engine;
+import vx_grep::search;
+
+const FILE_BATCH_SIZE : i32 = 64;
+const FILE_SPLIT_THRESHOLD : i32 = 64;
+const WORK_QUEUE_CAP : i64 = 4096i64;
+const WORK_QUEUE_SOFT_MAX : i64 = 3800i64;
+const MAX_WORKERS : i32 = 62;
+const WAKE_STRIDE : i32 = 8; // 8 * 8B = 64B cache line per worker wake word
+
+struct WalkResult {
+  matched : bool,
+  had_error : bool,
+}
+
+impl Copy for WalkResult {}
+
+/// One directory work item owned exclusively by a worker (holds NO open fd — stays in Linux's
+/// 1-cache-line 64-fd inline `fd_array` and eliminates `dir_fd->f_count` bouncing!).
+struct DirTask {
+  display_path : Vec<u8>,
+  rel_path : Vec<u8>,
+  depth : i32,
+  ignore : Arc<IgnoreRules>,
+}
+
+/// Shared packed list of regular file names within one directory, split into parallel batches.
+struct DirFileList {
+  display_prefix : Vec<u8>,
+  // Packed `[len_lo: u8, len_hi: u8, name_bytes...]` for matching regular files.
+  names : Vec<u8>,
+  // Starting byte offset in `names` for each file index `0..file_count`.
+  offsets : Vec<i32>,
+}
+
+/// A slice `[start_idx, end_idx)` of files in a `DirFileList` to open and search in parallel.
+struct FileBatch {
+  list : Arc<DirFileList>,
+  start_idx : i32,
+  end_idx : i32,
+}
+
+enum WorkItem {
+  Dir(DirTask),
+  Files(FileBatch),
+}
+
+struct SortedOutput {
+  path : Vec<u8>,
+  output : Vec<u8>,
+}
+
+fn clone_range(buf : &Vec<u8>, from : i32, to : i32) -> Vec<u8> {
+  let sub = buf.slice(from, to);
+  return clone_slice(&sub);
+}
+
+/// Append `name` onto `base` with `/` separator when `base` is non-empty.
+fn push_path_component(base : &mut Vec<u8>, name : &Slice<u8>) -> void {
+  if !base.is_empty() && base.get(base.len() - 1) != BYTE_SLASH {
+    base.push(BYTE_SLASH);
+  }
+  base.extend_from_slice(name);
+}
+
+fn is_dot_file_name(name : &Slice<u8>, lit : String) -> bool {
+  let b = lit.to_bytes();
+  let bsl = b.as_slice_all();
+  return name.eq_bytes(&bsl);
+}
+
+/// Load a named ignore file (e.g. `.gitignore`) directly from `folder` via `openat` if present.
+fn try_load_ignore_in_folder(
+  folder : &Folder,
+  filename : String,
+  base_len : i32,
+  tmp_buf : &mut Vec<u8>,
+  rules : &mut IgnoreRules
+) -> void {
+  let nb = filename.to_bytes();
+  let nsl = nb.as_slice_all();
+  match folder.open_entry_file(&nsl, true) {
+    Result<File, FileError>::Ok(f_ok) => {
+      let mut f = f_ok;
+      tmp_buf.clear();
+      match f.read_to_end(tmp_buf) {
+        Result<i64, FileError>::Ok(_n) => {
+          let csl = tmp_buf.as_slice_all();
+          rules.parse_ignore_file(&csl, base_len);
+        }
+        Result<i64, FileError>::Err(_e) => {}
+      }
+    }
+    Result<File, FileError>::Err(_e) => {}
+  }
+}
+
+/// Load `.git/info/exclude` when `.git` is a subfolder of `folder`.
+fn try_load_git_info_exclude(
+  folder : &Folder,
+  base_len : i32,
+  tmp_buf : &mut Vec<u8>,
+  rules : &mut IgnoreRules
+) -> void {
+  let git_s = String::from_literal(".git").to_bytes();
+  let git_sl = git_s.as_slice_all();
+  match folder.open_entry_folder(&git_sl, true) {
+    Result<Folder, FileError>::Ok(git_dir) => {
+      let info_s = String::from_literal("info").to_bytes();
+      let info_sl = info_s.as_slice_all();
+      match git_dir.open_entry_folder(&info_sl, true) {
+        Result<Folder, FileError>::Ok(info_dir) => {
+          try_load_ignore_in_folder(&info_dir, String::from_literal("exclude"), base_len, tmp_buf, rules);
+        }
+        Result<Folder, FileError>::Err(_e) => {}
+      }
+    }
+    Result<Folder, FileError>::Err(_e) => {}
+  }
+}
+
+/// Decide whether a file or directory entry should be skipped according to hidden, ignore, glob, and type rules.
+fn should_include_entry(
+  cfg : &Config,
+  dir_ignore : &IgnoreRules,
+  rel_path : &Slice<u8>,
+  name : &Slice<u8>,
+  is_dir : bool
+) -> bool {
+  let is_hidden = name.len() > 0 && name[0] == BYTE_DOT;
+
+  let mut cli_verdict = 0;
+  if !cfg.cli_globs.is_empty() {
+    cli_verdict = cfg.cli_globs.evaluate_cli_globs(rel_path, name, is_dir);
+    if cli_verdict < 0 {
+      return false;
+    }
+  }
+
+  if is_hidden && !cfg.hidden && cli_verdict <= 0 {
+    return false;
+  }
+
+  if !cfg.no_ignore && cli_verdict <= 0 && !dir_ignore.is_empty() {
+    let ig = dir_ignore.evaluate(rel_path, name, is_dir);
+    if ig > 0 {
+      return false;
+    }
+  }
+
+  if !is_dir {
+    if !cfg.cli_globs.is_empty() && cfg.cli_globs.has_positive_rule() && cli_verdict <= 0 {
+      return false;
+    }
+    if !cfg.type_excludes.is_empty() {
+      if cfg.type_excludes.evaluate(rel_path, name, false) > 0 {
+        return false;
+      }
+    }
+    if !cfg.type_includes.is_empty() {
+      if cfg.type_includes.evaluate(rel_path, name, false) <= 0 {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/// Scan `entries_raw` for local ignore files (`.git`, `.gitignore`, `.ignore`, `.rgignore`).
+/// Copy-on-write: returns `parent_ignore` untouched (zero heap allocation!) when none exist.
+fn maybe_extend_ignore_rules(
+  folder : &Folder,
+  entries_raw : &Slice<u8>,
+  cfg : &Config,
+  rel_base_len : i32,
+  tmp_buf : &mut Vec<u8>,
+  parent_ignore : Arc<IgnoreRules>
+) -> Arc<IgnoreRules> {
+  if cfg.no_ignore {
+    return parent_ignore;
+  }
+  let mut has_git_entry = false;
+  let mut has_git_dir = false;
+  let mut has_gitignore = false;
+  let mut has_ignore = false;
+  let mut has_rgignore = false;
+
+  let n = entries_raw.len();
+  let mut p = 0;
+  while p + 3 <= n {
+    let kind = entries_raw[p];
+    let nlen = (entries_raw[p + 1] as i32) | ((entries_raw[p + 2] as i32) << 8);
+    let ns = p + 3;
+    let ne = ns + nlen;
+    if ne > n {
+      break;
+    }
+    if nlen >= 4 && entries_raw[ns] == BYTE_DOT {
+      let name = entries_raw.slice(ns, ne);
+      if nlen == 4 && is_dot_file_name(&name, String::from_literal(".git")) {
+        has_git_entry = true;
+        if kind == DIR_KIND_FOLDER {
+          has_git_dir = true;
+        }
+      } else if nlen == 10 && is_dot_file_name(&name, String::from_literal(".gitignore")) {
+        has_gitignore = true;
+      } else if nlen == 7 && is_dot_file_name(&name, String::from_literal(".ignore")) {
+        has_ignore = true;
+      } else if nlen == 9 && is_dot_file_name(&name, String::from_literal(".rgignore")) {
+        has_rgignore = true;
+      }
+    }
+    p = ne;
+  }
+
+  let parent_in_git = parent_ignore.get().in_git_repo;
+  let now_in_git = parent_in_git || has_git_entry;
+  let need_git_exclude = has_git_dir && !cfg.no_ignore_vcs;
+  // Match ripgrep's default `--require-git`: only apply `.gitignore` inside a git repository.
+  let need_gi = has_gitignore && now_in_git && !cfg.no_ignore_vcs;
+  let need_ig = has_ignore && !cfg.no_ignore_dot;
+  let need_rg = has_rgignore && !cfg.no_ignore_dot;
+  let need_git_flag = now_in_git && !parent_in_git;
+  if !need_git_exclude && !need_gi && !need_ig && !need_rg && !need_git_flag {
+    return parent_ignore;
+  }
+
+  let mut rules = parent_ignore.get().clone_rules();
+  rules.in_git_repo = now_in_git;
+  if need_git_exclude {
+    try_load_git_info_exclude(folder, rel_base_len, tmp_buf, &mut rules);
+  }
+  if need_gi {
+    try_load_ignore_in_folder(folder, String::from_literal(".gitignore"), rel_base_len, tmp_buf, &mut rules);
+  }
+  if need_ig {
+    try_load_ignore_in_folder(folder, String::from_literal(".ignore"), rel_base_len, tmp_buf, &mut rules);
+  }
+  if need_rg {
+    try_load_ignore_in_folder(folder, String::from_literal(".rgignore"), rel_base_len, tmp_buf, &mut rules);
+  }
+  return Arc<IgnoreRules>::new(rules);
+}
+
+/// Atomically claim and wake up to `count` sleeping workers via per-worker wake words (zero thundering herd).
+fn wake_sleeping_workers(
+  count : i32,
+  sleeping_mask : &AtomicI64,
+  worker_wakes : &Vec<AtomicI64>
+) -> void {
+  let mut woken = 0;
+  while woken < count {
+    let mask = sleeping_mask.load(AtomicOrdering::SeqCst);
+    if mask == 0i64 {
+      break;
+    }
+    let bit = mask & (0i64 - mask);
+    let prev = sleeping_mask.fetch_and(!bit, AtomicOrdering::SeqCst);
+    if (prev & bit) != 0i64 {
+      let wid = (bit as u64).trailing_zeros() as i32;
+      let wword = worker_wakes.get_ref(wid * WAKE_STRIDE);
+      let _ = wword.fetch_add(1i64, AtomicOrdering::SeqCst);
+      wake_all(wword);
+      woken = woken + 1;
+    }
+  }
+}
+
+/// Wake every worker on termination (`in_flight == 0` or `stop_flag`).
+fn wake_all_workers(
+  sleeping_mask : &AtomicI64,
+  worker_wakes : &Vec<AtomicI64>,
+  num_workers : i32
+) -> void {
+  sleeping_mask.store(0i64, AtomicOrdering::SeqCst);
+  for wid in 0..num_workers {
+    let wword = worker_wakes.get_ref(wid * WAKE_STRIDE);
+    let _ = wword.fetch_add(1i64, AtomicOrdering::SeqCst);
+    wake_all(wword);
+  }
+}
+
+/// Non-blocking lock-free send into the shared `WorkQueue`; overflows safely to `local_stack`.
+/// Increments `in_flight` BEFORE sending so the `in_flight == Q + B` invariant always holds.
+fn try_publish_shared(
+  item : WorkItem,
+  tx : &Sender<WorkItem>,
+  queued_slots : &AtomicI64,
+  in_flight : &AtomicI64,
+  local_stack : &mut Vec<WorkItem>
+) -> bool {
+  let prev = queued_slots.fetch_add(1i64, AtomicOrdering::Relaxed);
+  if prev < WORK_QUEUE_SOFT_MAX {
+    let _ = in_flight.fetch_add(1i64, AtomicOrdering::SeqCst);
+    match tx.send(item) {
+      Result<void, SendError<WorkItem>>::Ok(_) => {
+        return true;
+      }
+      Result<void, SendError<WorkItem>>::Err(err) => {
+        let _ = in_flight.fetch_sub(1i64, AtomicOrdering::SeqCst);
+        let _ = queued_slots.fetch_sub(1i64, AtomicOrdering::Relaxed);
+        local_stack.push(err.value);
+        return false;
+      }
+    }
+  } else {
+    let _ = queued_slots.fetch_sub(1i64, AtomicOrdering::Relaxed);
+    local_stack.push(item);
+    return false;
+  }
+}
+
+/// Share the shallowest (bottom) half of `local_stack` into the lock-free `WorkQueue` when peers sleep.
+fn share_bottom_half_of_stack(
+  local_stack : Vec<WorkItem>,
+  tx : &Sender<WorkItem>,
+  queued_slots : &AtomicI64,
+  in_flight : &AtomicI64,
+  sleeping_mask : &AtomicI64,
+  worker_wakes : &Vec<AtomicI64>
+) -> Vec<WorkItem> {
+  let total = local_stack.len();
+  if total < 2 {
+    return local_stack;
+  }
+  let share_n = total / 2;
+  let mut kept = Vec<WorkItem>::with_capacity(total - share_n + 8);
+  let mut pushed = 0;
+  let mut idx = 0;
+  for it in local_stack.into_iter() {
+    if idx < share_n {
+      if try_publish_shared(it, tx, queued_slots, in_flight, &mut kept) {
+        pushed = pushed + 1;
+      }
+    } else {
+      kept.push(it);
+    }
+    idx = idx + 1;
+  }
+  if pushed > 0 {
+    wake_sleeping_workers(pushed, sleeping_mask, worker_wakes);
+  }
+  return kept;
+}
+
+fn open_dir_for_task(files : &Files, display_path : &Vec<u8>) -> Result<Folder, FileError> {
+  if display_path.is_empty() {
+    let dot = String::from_literal(".").to_bytes();
+    let dsl = dot.as_slice_all();
+    return Folder::open_slice(files, &dsl);
+  }
+  let psl = display_path.as_slice_all();
+  return Folder::open_slice(files, &psl);
+}
+
+fn search_one_path_entry(
+  files : &Files,
+  disp_sl : &Slice<u8>,
+  cfg : &Config,
+  re : &CompiledRegex,
+  cache : &mut RegexCache,
+  file_buf : &mut Vec<u8>,
+  out_buf : &mut Vec<u8>,
+  sorted_results : &Mutex<Vec<SortedOutput>>,
+  matched_any : &AtomicBool,
+  stop_flag : &AtomicBool,
+  stdout : &Stdout,
+  collect_sorted : bool
+) -> void {
+  if cfg.mode == MODE_FILES_ONLY {
+    matched_any.store(true, AtomicOrdering::Release);
+    if collect_sorted {
+      let mut line_out = Vec<u8>::with_capacity(disp_sl.len() + 1);
+      line_out.extend_from_slice(disp_sl);
+      line_out.push(BYTE_NL);
+      let mut sr = sorted_results.lock();
+      sr.get().push(SortedOutput {
+        path : clone_slice(disp_sl),
+        output : line_out,
+      });
+    } else {
+      out_buf.extend_from_slice(disp_sl);
+      out_buf.push(BYTE_NL);
+      if out_buf.len() >= 16384 {
+        let osl = out_buf.as_slice_all();
+        let _ = stdout.write_slice(&osl);
+        out_buf.clear();
+      }
+    }
+    return;
+  }
+
+  // Fast path: 1 FFI call (lock-free RCU `open(AT_FDCWD)` + `read(64 KiB)` + `close`) with
+  // ZERO heap File alloc, ZERO `dir_fd->f_count` bouncing, and ZERO drop cancel-scope overhead!
+  match File::read_head_slice(files, disp_sl, cfg.follow_symlinks, file_buf, 65536) {
+    Result<Option<File>, FileError>::Ok(rest_opt) => {
+      let mut res = SearchResult {
+        matched_lines : 0i64, matched_count : 0i64, had_binary : false
+      };
+      let out_before = out_buf.len();
+      let mut skip_binary = false;
+      match rest_opt {
+        Option<File>::Some(f_ok) => {
+          let mut f = f_ok;
+          if !cfg.search_binary {
+            let head_sl = file_buf.as_slice_all();
+            if is_binary_buffer(&head_sl, 8192) {
+              skip_binary = true;
+              res.had_binary = true;
+            }
+          }
+          if !skip_binary {
+            let _ = f.read_to_end(file_buf);
+          }
+        }
+        Option<File>::None => {}
+      }
+      if !skip_binary {
+        if file_buf.is_empty() {
+          if cfg.mode == MODE_FILES_WITHOUT_MATCH {
+            format_file_summary(out_buf, cfg, disp_sl, res);
+          }
+        } else {
+          let buf_sl = file_buf.as_slice_all();
+          res = search_buffer(&buf_sl, disp_sl, cfg, re, cache, out_buf, 1i64, 0i64, stop_flag);
+          if cfg.mode != MODE_NORMAL && cfg.mode != MODE_QUIET {
+            format_file_summary(out_buf, cfg, disp_sl, res);
+          }
+        }
+      }
+      if res.matched_lines > 0i64 || (cfg.mode == MODE_FILES_WITHOUT_MATCH && !res.had_binary && res.matched_lines == 0i64) {
+        matched_any.store(true, AtomicOrdering::Release);
+      }
+      if collect_sorted {
+        if out_buf.len() > out_before {
+          let file_out = clone_range(out_buf, out_before, out_buf.len());
+          out_buf.truncate(out_before);
+          let mut sr = sorted_results.lock();
+          sr.get().push(SortedOutput {
+            path : clone_slice(disp_sl),
+            output : file_out,
+          });
+        }
+      } else if out_buf.len() >= 16384 {
+        let osl = out_buf.as_slice_all();
+        let _ = stdout.write_slice(&osl);
+        out_buf.clear();
+      }
+    }
+    Result<Option<File>, FileError>::Err(_e) => {}
+  }
+}
+
+/// Process a batch of regular files `[start_idx, end_idx)` from a directory in parallel.
+fn process_file_batch(
+  batch : FileBatch,
+  files : &Files,
+  cfg : &Config,
+  re : &CompiledRegex,
+  cache : &mut RegexCache,
+  file_buf : &mut Vec<u8>,
+  out_buf : &mut Vec<u8>,
+  sorted_results : &Mutex<Vec<SortedOutput>>,
+  matched_any : &AtomicBool,
+  stop_flag : &AtomicBool,
+  stdout : &Stdout,
+  collect_sorted : bool
+) -> void {
+  let list = batch.list.get();
+  let mut disp = clone_vec_u8(&list.display_prefix);
+  let disp_saved = disp.len();
+  let names_sl = list.names.as_slice_all();
+  let mut idx = batch.start_idx;
+  while idx < batch.end_idx {
+    if stop_flag.load(AtomicOrdering::Relaxed) {
+      break;
+    }
+    let off = list.offsets.get(idx);
+    let nlen = (names_sl[off] as i32) | ((names_sl[off + 1] as i32) << 8);
+    let name = names_sl.slice(off + 2, off + 2 + nlen);
+    disp.truncate(disp_saved);
+    push_path_component(&mut disp, &name);
+    let disp_sl = disp.as_slice_all();
+    search_one_path_entry(
+      files, &disp_sl, cfg, re, cache, file_buf, out_buf,
+      sorted_results, matched_any, stop_flag, stdout, collect_sorted
+    );
+    idx = idx + 1;
+  }
+}
+
+/// Pack files `file_starts[from_idx..fcount]` into a shared `DirFileList` and publish 64-file
+/// `FileBatch`es into `tx` (keeping the first batch to run locally if `!defer_all`).
+fn split_remaining_files_to_batches(
+  display_prefix : Vec<u8>,
+  entries_sl : &Slice<u8>,
+  file_starts : &Vec<i32>,
+  file_lens : &Vec<i32>,
+  from_idx : i32,
+  fcount : i32,
+  defer_all : bool,
+  files : &Files,
+  cfg : &Config,
+  re : &CompiledRegex,
+  cache : &mut RegexCache,
+  file_buf : &mut Vec<u8>,
+  out_buf : &mut Vec<u8>,
+  local_stack : &mut Vec<WorkItem>,
+  tx : &Sender<WorkItem>,
+  queued_slots : &AtomicI64,
+  sorted_results : &Mutex<Vec<SortedOutput>>,
+  sleeping_mask : &AtomicI64,
+  worker_wakes : &Vec<AtomicI64>,
+  in_flight : &AtomicI64,
+  matched_any : &AtomicBool,
+  stop_flag : &AtomicBool,
+  stdout : &Stdout,
+  collect_sorted : bool
+) -> void {
+  let rem = fcount - from_idx;
+  let mut packed_names = Vec<u8>::with_capacity(rem * 24);
+  let mut offsets = Vec<i32>::with_capacity(rem);
+  let mut i = from_idx;
+  while i < fcount {
+    let ns = file_starts.get(i);
+    let nl = file_lens.get(i);
+    offsets.push(packed_names.len());
+    packed_names.push((nl & 255) as u8);
+    packed_names.push(((nl >> 8) & 255) as u8);
+    let name = entries_sl.slice(ns, ns + nl);
+    packed_names.extend_from_slice(&name);
+    i = i + 1;
+  }
+  let shared_list = Arc<DirFileList>::new(DirFileList {
+    display_prefix : display_prefix,
+    names : packed_names,
+    offsets : offsets,
+  });
+
+  let mut b_start = if defer_all {
+    0
+  } else {
+    FILE_BATCH_SIZE
+  };
+  let mut pushed_shared = 0;
+  while b_start < rem {
+    let mut b_end = b_start + FILE_BATCH_SIZE;
+    if b_end > rem {
+      b_end = rem;
+    }
+    let batch_item = WorkItem::Files(FileBatch {
+      list : shared_list.clone(),
+      start_idx : b_start,
+      end_idx : b_end,
+    });
+    if try_publish_shared(batch_item, tx, queued_slots, in_flight, local_stack) {
+      pushed_shared = pushed_shared + 1;
+    }
+    b_start = b_end;
+  }
+  if pushed_shared > 0 && !defer_all {
+    wake_sleeping_workers(pushed_shared, sleeping_mask, worker_wakes);
+  }
+  if !defer_all {
+    let first_end = if FILE_BATCH_SIZE < rem {
+      FILE_BATCH_SIZE
+    } else {
+      rem
+    };
+    let first_batch = FileBatch {
+      list : shared_list,
+      start_idx : 0,
+      end_idx : first_end,
+    };
+    process_file_batch(
+      first_batch, files, cfg, re, cache, file_buf, out_buf,
+      sorted_results, matched_any, stop_flag, stdout, collect_sorted
+    );
+  }
+}
+
+/// Process one `DirTask` in single-threaded mode (zero atomics, zero work queue overhead).
+fn process_dir_task_serial(
+  task : DirTask,
+  files : &Files,
+  cfg : &Config,
+  re : &CompiledRegex,
+  cache : &mut RegexCache,
+  dir_buf : &mut Vec<u8>,
+  file_buf : &mut Vec<u8>,
+  out_buf : &mut Vec<u8>,
+  local_stack : &mut Vec<WorkItem>,
+  sorted_results : &Mutex<Vec<SortedOutput>>,
+  matched_any : &AtomicBool,
+  stop_flag : &AtomicBool,
+  stdout : &Stdout,
+  collect_sorted : bool
+) -> void {
+  if stop_flag.load(AtomicOrdering::Relaxed) {
+    return;
+  }
+  let folder = match open_dir_for_task(files, &task.display_path) {
+    Result<Folder, FileError>::Ok(fd) => {
+      fd
+    }
+    Result<Folder, FileError>::Err(_e) => {
+      return;
+    }
+  };
+  match folder.read_entries_raw_fresh(dir_buf) {
+    Result<i32, FileError>::Ok(_cnt) => {}
+    Result<i32, FileError>::Err(_e) => {
+      return;
+    }
+  }
+  let rel_base_len = task.rel_path.len();
+  let entries_sl = dir_buf.as_slice_all();
+  let dir_ignore = maybe_extend_ignore_rules(&folder, &entries_sl, cfg, rel_base_len, file_buf, task.ignore);
+  let ig_ref = dir_ignore.get();
+
+  let mut display_cur = task.display_path;
+  let mut rel_cur = task.rel_path;
+  let disp_saved = display_cur.len();
+  let rel_saved = rel_cur.len();
+
+  let n = entries_sl.len();
+  let mut p = 0;
+  let next_depth = task.depth + 1;
+  let can_descend = cfg.max_depth < 0 || next_depth < cfg.max_depth;
+
+  let mut file_starts = Vec<i32>::new();
+  let mut file_lens = Vec<i32>::new();
+
+  while p + 3 <= n {
+    if stop_flag.load(AtomicOrdering::Relaxed) {
+      break;
+    }
+    let mut kind = entries_sl[p];
+    let nlen = (entries_sl[p + 1] as i32) | ((entries_sl[p + 2] as i32) << 8);
+    let ns = p + 3;
+    let ne = ns + nlen;
+    if ne > n {
+      break;
+    }
+    let name = entries_sl.slice(ns, ne);
+    p = ne;
+
+    if kind == DIR_KIND_UNKNOWN {
+      match folder.entry_kind(&name, cfg.follow_symlinks) {
+        Result<u8, FileError>::Ok(k) => {
+          kind = k;
+        }
+        Result<u8, FileError>::Err(_e) => {
+          continue;
+        }
+      }
+    } else if kind == DIR_KIND_SYMLINK {
+      if !cfg.follow_symlinks {
+        continue;
+      }
+      match folder.entry_kind(&name, true) {
+        Result<u8, FileError>::Ok(k) => {
+          kind = k;
+        }
+        Result<u8, FileError>::Err(_e) => {
+          continue;
+        }
+      }
+    }
+
+    let is_dir = kind == DIR_KIND_FOLDER;
+    if !is_dir && kind != DIR_KIND_REGULAR {
+      continue;
+    }
+
+    rel_cur.truncate(rel_saved);
+    push_path_component(&mut rel_cur, &name);
+    let rel_sl = rel_cur.as_slice_all();
+
+    if !should_include_entry(cfg, ig_ref, &rel_sl, &name, is_dir) {
+      continue;
+    }
+
+    if is_dir {
+      if !can_descend {
+        continue;
+      }
+      display_cur.truncate(disp_saved);
+      push_path_component(&mut display_cur, &name);
+      let disp_sl = display_cur.as_slice_all();
+      local_stack.push(WorkItem::Dir(DirTask {
+        display_path : clone_slice(&disp_sl),
+        rel_path : clone_slice(&rel_sl),
+        depth : next_depth,
+        ignore : dir_ignore.clone(),
+      }));
+    } else {
+      file_starts.push(ns);
+      file_lens.push(nlen);
+    }
+  }
+  // Close directory fd immediately BEFORE reading any files!
+  drop(folder);
+
+  let fcount = file_starts.len();
+  for i in 0..fcount {
+    if stop_flag.load(AtomicOrdering::Relaxed) {
+      break;
+    }
+    let ns = file_starts.get(i);
+    let nl = file_lens.get(i);
+    let name = entries_sl.slice(ns, ns + nl);
+    display_cur.truncate(disp_saved);
+    push_path_component(&mut display_cur, &name);
+    let disp_sl = display_cur.as_slice_all();
+    search_one_path_entry(
+      files, &disp_sl, cfg, re, cache, file_buf, out_buf,
+      sorted_results, matched_any, stop_flag, stdout, collect_sorted
+    );
+  }
+}
+
+/// Process one `DirTask` in demand-driven lock-free parallel mode:
+/// - Opens dir, reads `getdents64`, closes dir fd IMMEDIATELY (at most 1 open fd per worker!).
+/// - While all peers are busy (`sleeping_mask == 0`), keeps subdirs and files 100% thread-local.
+/// - The instant any peer sleeps (`sleeping_mask != 0`), shares subdirs and splits large flat
+///   directories (>= 64 remaining files) into parallel 64-file `FileBatch`es!
+fn process_dir_task_parallel(
+  task : DirTask,
+  files : &Files,
+  cfg : &Config,
+  re : &CompiledRegex,
+  cache : &mut RegexCache,
+  dir_buf : &mut Vec<u8>,
+  file_buf : &mut Vec<u8>,
+  out_buf : &mut Vec<u8>,
+  local_stack : &mut Vec<WorkItem>,
+  tx : &Sender<WorkItem>,
+  queued_slots : &AtomicI64,
+  sorted_results : &Mutex<Vec<SortedOutput>>,
+  sleeping_mask : &AtomicI64,
+  worker_wakes : &Vec<AtomicI64>,
+  in_flight : &AtomicI64,
+  matched_any : &AtomicBool,
+  stop_flag : &AtomicBool,
+  stdout : &Stdout,
+  collect_sorted : bool
+) -> void {
+  if stop_flag.load(AtomicOrdering::Relaxed) {
+    return;
+  }
+  let folder = match open_dir_for_task(files, &task.display_path) {
+    Result<Folder, FileError>::Ok(fd) => {
+      fd
+    }
+    Result<Folder, FileError>::Err(_e) => {
+      return;
+    }
+  };
+  match folder.read_entries_raw_fresh(dir_buf) {
+    Result<i32, FileError>::Ok(_cnt) => {}
+    Result<i32, FileError>::Err(_e) => {
+      return;
+    }
+  }
+  let rel_base_len = task.rel_path.len();
+  let entries_sl = dir_buf.as_slice_all();
+  let dir_ignore = maybe_extend_ignore_rules(&folder, &entries_sl, cfg, rel_base_len, file_buf, task.ignore);
+  let ig_ref = dir_ignore.get();
+
+  let mut display_cur = task.display_path;
+  let mut rel_cur = task.rel_path;
+  let disp_saved = display_cur.len();
+  let rel_saved = rel_cur.len();
+
+  let n = entries_sl.len();
+  let mut p = 0;
+  let next_depth = task.depth + 1;
+  let can_descend = cfg.max_depth < 0 || next_depth < cfg.max_depth;
+
+  let mut subdirs = Vec<WorkItem>::new();
+  let mut file_starts = Vec<i32>::new();
+  let mut file_lens = Vec<i32>::new();
+
+  while p + 3 <= n {
+    if stop_flag.load(AtomicOrdering::Relaxed) {
+      break;
+    }
+    let mut kind = entries_sl[p];
+    let nlen = (entries_sl[p + 1] as i32) | ((entries_sl[p + 2] as i32) << 8);
+    let ns = p + 3;
+    let ne = ns + nlen;
+    if ne > n {
+      break;
+    }
+    let name = entries_sl.slice(ns, ne);
+    p = ne;
+
+    if kind == DIR_KIND_UNKNOWN {
+      match folder.entry_kind(&name, cfg.follow_symlinks) {
+        Result<u8, FileError>::Ok(k) => {
+          kind = k;
+        }
+        Result<u8, FileError>::Err(_e) => {
+          continue;
+        }
+      }
+    } else if kind == DIR_KIND_SYMLINK {
+      if !cfg.follow_symlinks {
+        continue;
+      }
+      match folder.entry_kind(&name, true) {
+        Result<u8, FileError>::Ok(k) => {
+          kind = k;
+        }
+        Result<u8, FileError>::Err(_e) => {
+          continue;
+        }
+      }
+    }
+
+    let is_dir = kind == DIR_KIND_FOLDER;
+    if !is_dir && kind != DIR_KIND_REGULAR {
+      continue;
+    }
+
+    rel_cur.truncate(rel_saved);
+    push_path_component(&mut rel_cur, &name);
+    let rel_sl = rel_cur.as_slice_all();
+
+    if !should_include_entry(cfg, ig_ref, &rel_sl, &name, is_dir) {
+      continue;
+    }
+
+    if is_dir {
+      if !can_descend {
+        continue;
+      }
+      display_cur.truncate(disp_saved);
+      push_path_component(&mut display_cur, &name);
+      let disp_sl = display_cur.as_slice_all();
+      subdirs.push(WorkItem::Dir(DirTask {
+        display_path : clone_slice(&disp_sl),
+        rel_path : clone_slice(&rel_sl),
+        depth : next_depth,
+        ignore : dir_ignore.clone(),
+      }));
+    } else {
+      file_starts.push(ns);
+      file_lens.push(nlen);
+    }
+  }
+  // Close directory fd immediately BEFORE reading any files or spawning batches!
+  drop(folder);
+
+  let n_subdirs = subdirs.len();
+  let fcount = file_starts.len();
+
+  // Demand-driven subdir sharing: keep 100% local while all peers are busy!
+  if n_subdirs > 0 {
+    if sleeping_mask.load(AtomicOrdering::Relaxed) != 0i64 {
+      let keep_local = if fcount > 0 {
+        0
+      } else {
+        1
+      };
+      let mut pushed_shared = 0;
+      let mut idx_s = 0;
+      for sub_item in subdirs.into_iter() {
+        if idx_s < keep_local {
+          local_stack.push(sub_item);
+        } else {
+          if try_publish_shared(sub_item, tx, queued_slots, in_flight, local_stack) {
+            pushed_shared = pushed_shared + 1;
+          }
+        }
+        idx_s = idx_s + 1;
+      }
+      if pushed_shared > 0 {
+        wake_sleeping_workers(pushed_shared, sleeping_mask, worker_wakes);
+      }
+    } else {
+      for sub_item in subdirs.into_iter() {
+        local_stack.push(sub_item);
+      }
+    }
+  }
+
+  if fcount == 0 || stop_flag.load(AtomicOrdering::Relaxed) {
+    return;
+  }
+
+  // Search files inline; check every 32 files whether a peer went idle on a huge flat directory
+  // and split the remaining `[i..fcount)` files into 64-file parallel `FileBatch`es on demand!
+  let mut i = 0;
+  while i < fcount {
+    if stop_flag.load(AtomicOrdering::Relaxed) {
+      break;
+    }
+    if (i & 31) == 0 && (fcount - i) >= FILE_SPLIT_THRESHOLD && cfg.mode != MODE_FILES_ONLY && sleeping_mask.load(AtomicOrdering::Relaxed) != 0i64 {
+      display_cur.truncate(disp_saved);
+      split_remaining_files_to_batches(
+        display_cur, &entries_sl, &file_starts, &file_lens, i, fcount, false,
+        files, cfg, re, cache, file_buf, out_buf, local_stack, tx, queued_slots, sorted_results,
+        sleeping_mask, worker_wakes, in_flight, matched_any, stop_flag, stdout, collect_sorted
+      );
+      return;
+    }
+    let ns = file_starts.get(i);
+    let nl = file_lens.get(i);
+    let name = entries_sl.slice(ns, ns + nl);
+    display_cur.truncate(disp_saved);
+    push_path_component(&mut display_cur, &name);
+    let disp_sl = display_cur.as_slice_all();
+    search_one_path_entry(
+      files, &disp_sl, cfg, re, cache, file_buf, out_buf,
+      sorted_results, matched_any, stop_flag, stdout, collect_sorted
+    );
+    i = i + 1;
+  }
+}
+
+/// Expand one `DirTask` during root pre-expansion before spawning workers:
+/// appends its immediate subdirectories into `out_dirs` and any files into `out_files` (`FileBatch`).
+fn expand_one_dir_for_seed(
+  task : DirTask,
+  files : &Files,
+  cfg : &Config,
+  dir_buf : &mut Vec<u8>,
+  tmp_buf : &mut Vec<u8>,
+  out_dirs : &mut Vec<DirTask>,
+  out_files : &mut Vec<WorkItem>
+) -> void {
+  let folder = match open_dir_for_task(files, &task.display_path) {
+    Result<Folder, FileError>::Ok(fd) => {
+      fd
+    }
+    Result<Folder, FileError>::Err(_e) => {
+      return;
+    }
+  };
+  match folder.read_entries_raw_fresh(dir_buf) {
+    Result<i32, FileError>::Ok(_cnt) => {}
+    Result<i32, FileError>::Err(_e) => {
+      return;
+    }
+  }
+  let rel_base_len = task.rel_path.len();
+  let entries_sl = dir_buf.as_slice_all();
+  let dir_ignore = maybe_extend_ignore_rules(&folder, &entries_sl, cfg, rel_base_len, tmp_buf, task.ignore);
+  let ig_ref = dir_ignore.get();
+
+  let mut display_cur = task.display_path;
+  let mut rel_cur = task.rel_path;
+  let disp_saved = display_cur.len();
+  let rel_saved = rel_cur.len();
+
+  let n = entries_sl.len();
+  let mut p = 0;
+  let next_depth = task.depth + 1;
+  let can_descend = cfg.max_depth < 0 || next_depth < cfg.max_depth;
+
+  let mut file_starts = Vec<i32>::new();
+  let mut file_lens = Vec<i32>::new();
+
+  while p + 3 <= n {
+    let mut kind = entries_sl[p];
+    let nlen = (entries_sl[p + 1] as i32) | ((entries_sl[p + 2] as i32) << 8);
+    let ns = p + 3;
+    let ne = ns + nlen;
+    if ne > n {
+      break;
+    }
+    let name = entries_sl.slice(ns, ne);
+    p = ne;
+
+    if kind == DIR_KIND_UNKNOWN {
+      match folder.entry_kind(&name, cfg.follow_symlinks) {
+        Result<u8, FileError>::Ok(k) => {
+          kind = k;
+        }
+        Result<u8, FileError>::Err(_e) => {
+          continue;
+        }
+      }
+    } else if kind == DIR_KIND_SYMLINK {
+      if !cfg.follow_symlinks {
+        continue;
+      }
+      match folder.entry_kind(&name, true) {
+        Result<u8, FileError>::Ok(k) => {
+          kind = k;
+        }
+        Result<u8, FileError>::Err(_e) => {
+          continue;
+        }
+      }
+    }
+
+    let is_dir = kind == DIR_KIND_FOLDER;
+    if !is_dir && kind != DIR_KIND_REGULAR {
+      continue;
+    }
+
+    rel_cur.truncate(rel_saved);
+    push_path_component(&mut rel_cur, &name);
+    let rel_sl = rel_cur.as_slice_all();
+
+    if !should_include_entry(cfg, ig_ref, &rel_sl, &name, is_dir) {
+      continue;
+    }
+
+    if is_dir {
+      if !can_descend {
+        continue;
+      }
+      display_cur.truncate(disp_saved);
+      push_path_component(&mut display_cur, &name);
+      let disp_sl = display_cur.as_slice_all();
+      out_dirs.push(DirTask {
+        display_path : clone_slice(&disp_sl),
+        rel_path : clone_slice(&rel_sl),
+        depth : next_depth,
+        ignore : dir_ignore.clone(),
+      });
+    } else {
+      file_starts.push(ns);
+      file_lens.push(nlen);
+    }
+  }
+  drop(folder);
+
+  let fcount = file_starts.len();
+  if fcount == 0 {
+    return;
+  }
+  display_cur.truncate(disp_saved);
+  let mut packed_names = Vec<u8>::with_capacity(fcount * 24);
+  let mut offsets = Vec<i32>::with_capacity(fcount);
+  for i in 0..fcount {
+    let ns = file_starts.get(i);
+    let nl = file_lens.get(i);
+    offsets.push(packed_names.len());
+    packed_names.push((nl & 255) as u8);
+    packed_names.push(((nl >> 8) & 255) as u8);
+    let name = entries_sl.slice(ns, ns + nl);
+    packed_names.extend_from_slice(&name);
+  }
+  let shared_list = Arc<DirFileList>::new(DirFileList {
+    display_prefix : display_cur,
+    names : packed_names,
+    offsets : offsets,
+  });
+  let mut b_start = 0;
+  while b_start < fcount {
+    let mut b_end = b_start + FILE_BATCH_SIZE;
+    if b_end > fcount {
+      b_end = fcount;
+    }
+    out_files.push(WorkItem::Files(FileBatch {
+      list : shared_list.clone(),
+      start_idx : b_start,
+      end_idx : b_end,
+    }));
+    b_start = b_end;
+  }
+}
+
+/// Component-wise path comparison matching Rust `std::path::Path::cmp` (used by `rg --sort path`).
+fn compare_paths_by_component(a : &Slice<u8>, b : &Slice<u8>) -> i32 {
+  let na = a.len();
+  let nb = b.len();
+  let mut ia = 0;
+  let mut ib = 0;
+  while ia < na && ib < nb {
+    while ia < na && a[ia] == BYTE_SLASH {
+      ia = ia + 1;
+    }
+    while ib < nb && b[ib] == BYTE_SLASH {
+      ib = ib + 1;
+    }
+    if ia >= na || ib >= nb {
+      break;
+    }
+    let sa = ia;
+    while ia < na && a[ia] != BYTE_SLASH {
+      ia = ia + 1;
+    }
+    let sb = ib;
+    while ib < nb && b[ib] != BYTE_SLASH {
+      ib = ib + 1;
+    }
+    let ca = a.slice(sa, ia);
+    let cb = b.slice(sb, ib);
+    let ord = ca.compare_bytes_with(&cb);
+    if ord != 0 {
+      return ord;
+    }
+  }
+  while ia < na && a[ia] == BYTE_SLASH {
+    ia = ia + 1;
+  }
+  while ib < nb && b[ib] == BYTE_SLASH {
+    ib = ib + 1;
+  }
+  if ia < na {
+    return 1;
+  }
+  if ib < nb {
+    return -1;
+  }
+  return 0;
+}
+
+fn compare_output_paths(items : &Vec<SortedOutput>, a : i32, b : i32, descending : bool) -> i32 {
+  let pa = items.get_ref(a).path.as_slice_all();
+  let pb = items.get_ref(b).path.as_slice_all();
+  let c = compare_paths_by_component(&pa, &pb);
+  return if descending {
+    -c
+  } else {
+    c
+  };
+}
+
+fn quicksort_indices(items : &Vec<SortedOutput>, idx : &mut Vec<i32>, lo : i32, hi : i32, descending : bool) -> void {
+  if hi - lo <= 16 {
+    let mut i = lo + 1;
+    while i <= hi {
+      let key = idx.get(i);
+      let mut j = i - 1;
+      while j >= lo && compare_output_paths(items, idx.get(j), key, descending) > 0 {
+        idx.set(j + 1, idx.get(j));
+        j = j - 1;
+      }
+      idx.set(j + 1, key);
+      i = i + 1;
+    }
+    return;
+  }
+  let mid = lo + (hi - lo) / 2;
+  let pivot = idx.get(mid);
+  let mut i = lo;
+  let mut j = hi;
+  while i <= j {
+    while compare_output_paths(items, idx.get(i), pivot, descending) < 0 {
+      i = i + 1;
+    }
+    while compare_output_paths(items, idx.get(j), pivot, descending) > 0 {
+      j = j - 1;
+    }
+    if i <= j {
+      let tmp = idx.get(i);
+      idx.set(i, idx.get(j));
+      idx.set(j, tmp);
+      i = i + 1;
+      j = j - 1;
+    }
+  }
+  if lo < j {
+    quicksort_indices(items, idx, lo, j, descending);
+  }
+  if i < hi {
+    quicksort_indices(items, idx, i, hi, descending);
+  }
+}
+
+fn flush_sorted_outputs(items : &Vec<SortedOutput>, descending : bool, stdout : &Stdout) -> void {
+  let n = items.len();
+  if n == 0 {
+    return;
+  }
+  let mut order = Vec<i32>::with_capacity(n);
+  for i in 0..n {
+    order.push(i);
+  }
+  quicksort_indices(items, &mut order, 0, n - 1, descending);
+  let mut batch = Vec<u8>::with_capacity(65536);
+  for i in 0..n {
+    let piece = items.get_ref(order.get(i)).output.as_slice_all();
+    batch.extend_from_slice(&piece);
+    if batch.len() >= 65536 {
+      let bsl = batch.as_slice_all();
+      let _ = stdout.write_slice(&bsl);
+      batch.clear();
+    }
+  }
+  if !batch.is_empty() {
+    let bsl = batch.as_slice_all();
+    let _ = stdout.write_slice(&bsl);
+  }
+}
+
+/// Load parent `.gitignore` / `.ignore` / `.rgignore` / `.git/info/exclude` for a relative root path
+/// like `tests` or `stdlib/core`, walking from `.` down to the parent of `root_path`.
+fn load_parent_ignores_for_root(
+  files : &Files,
+  root_path : &Slice<u8>,
+  cfg : &Config
+) -> (Vec<u8>, Arc<IgnoreRules>) {
+  let n = root_path.len();
+  let empty_arc = Arc<IgnoreRules>::new(IgnoreRules::new());
+  if n == 0 || root_path[0] == BYTE_SLASH || (n == 1 && root_path[0] == BYTE_DOT) {
+    return (Vec<u8>::new(), empty_arc);
+  }
+  let mut rel = Vec<u8>::new();
+  let mut start = 0;
+  while start + 2 <= n && root_path[start] == BYTE_DOT && root_path[start + 1] == BYTE_SLASH {
+    start = start + 2;
+  }
+  let mut end = n;
+  while end > start && root_path[end - 1] == BYTE_SLASH {
+    end = end - 1;
+  }
+  if start >= end {
+    return (Vec<u8>::new(), empty_arc);
+  }
+  let trimmed = root_path.slice(start, end);
+  rel.extend_from_slice(&trimmed);
+
+  if cfg.no_ignore || cfg.no_ignore_parent {
+    return (rel, empty_arc);
+  }
+  let mut cur_ignore = empty_arc;
+  let mut tmp = Vec<u8>::with_capacity(8192);
+  let mut dir_buf = Vec<u8>::with_capacity(8192);
+  let dot_b = String::from_literal(".").to_bytes();
+  let dot_sl = dot_b.as_slice_all();
+  match Folder::open_slice(files, &dot_sl) {
+    Result<Folder, FileError>::Ok(cwd_dir) => {
+      match cwd_dir.read_entries_raw_fresh(&mut dir_buf) {
+        Result<i32, FileError>::Ok(_c) => {
+          let esl = dir_buf.as_slice_all();
+          cur_ignore = maybe_extend_ignore_rules(&cwd_dir, &esl, cfg, 0, &mut tmp, cur_ignore);
+        }
+        Result<i32, FileError>::Err(_e) => {}
+      }
+    }
+    Result<Folder, FileError>::Err(_e) => {}
+  }
+  let rlen = rel.len();
+  let mut k = 0;
+  while k < rlen {
+    if rel.get(k) == BYTE_SLASH {
+      let prefix_sl = rel.slice(0, k);
+      match Folder::open_slice(files, &prefix_sl) {
+        Result<Folder, FileError>::Ok(pdir) => {
+          match pdir.read_entries_raw_fresh(&mut dir_buf) {
+            Result<i32, FileError>::Ok(_c) => {
+              let esl = dir_buf.as_slice_all();
+              cur_ignore = maybe_extend_ignore_rules(&pdir, &esl, cfg, k, &mut tmp, cur_ignore);
+            }
+            Result<i32, FileError>::Err(_e) => {}
+          }
+        }
+        Result<Folder, FileError>::Err(_e) => {}
+      }
+    }
+    k = k + 1;
+  }
+  return (rel, cur_ignore);
+}
+
+/// Worker loop shared by the main thread (worker 0) and spawned peers (`1..active_workers`).
+/// Maintains `in_flight == Q + B` where `Q` is items in `tx` and `B` is workers with `has_token == true`.
+fn run_worker_loop(
+  wid : i32,
+  active_workers : i32,
+  files : &Files,
+  cfg : &Config,
+  re : &CompiledRegex,
+  tx : &Sender<WorkItem>,
+  rx : &WorkReceiver<WorkItem>,
+  queued_slots : &AtomicI64,
+  sorted_results : &Mutex<Vec<SortedOutput>>,
+  sleeping_mask : &AtomicI64,
+  worker_wakes : &Vec<AtomicI64>,
+  in_flight : &AtomicI64,
+  matched_any : &AtomicBool,
+  stop_flag : &AtomicBool,
+  stdout : &Stdout,
+  collect_sorted : bool,
+  init_local : Vec<WorkItem>,
+  init_has_token : bool
+) -> void {
+  let mut local_stack = init_local;
+  let mut has_token = init_has_token;
+  let mut dir_buf = Vec<u8>::with_capacity(16384);
+  let mut file_buf = Vec<u8>::with_capacity(65536);
+  let mut out_buf = Vec<u8>::with_capacity(4096);
+  let mut cache = RegexCache::new(re);
+  let my_bit : i64 = 1i64 << (wid as i64);
+  let my_wake = worker_wakes.get_ref(wid * WAKE_STRIDE);
+
+  loop {
+    if stop_flag.load(AtomicOrdering::Relaxed) {
+      wake_all_workers(sleeping_mask, worker_wakes, active_workers);
+      break;
+    }
+
+    if has_token {
+      match local_stack.pop() {
+        Option<WorkItem>::Some(item) => {
+          match item {
+            WorkItem::Dir(dt) => {
+              process_dir_task_parallel(
+                dt, files, cfg, re, &mut cache, &mut dir_buf, &mut file_buf, &mut out_buf,
+                &mut local_stack, tx, queued_slots, sorted_results,
+                sleeping_mask, worker_wakes, in_flight,
+                matched_any, stop_flag, stdout, collect_sorted
+              );
+            }
+            WorkItem::Files(fb) => {
+              process_file_batch(
+                fb, files, cfg, re, &mut cache, &mut file_buf, &mut out_buf,
+                sorted_results, matched_any, stop_flag, stdout, collect_sorted
+              );
+            }
+          }
+          if stop_flag.load(AtomicOrdering::Relaxed) {
+            wake_all_workers(sleeping_mask, worker_wakes, active_workers);
+            break;
+          }
+          // Share shallowest (bottom) half of `local_stack` ONLY when a peer is sleeping!
+          if local_stack.len() >= 2 && sleeping_mask.load(AtomicOrdering::Relaxed) != 0i64 {
+            local_stack = share_bottom_half_of_stack(
+              local_stack, tx, queued_slots, in_flight, sleeping_mask, worker_wakes
+            );
+          }
+        }
+        Option<WorkItem>::None => {
+          // Whole local subtree finished: release our `B` token!
+          has_token = false;
+          let prev_inflight = in_flight.fetch_sub(1i64, AtomicOrdering::SeqCst);
+          if prev_inflight == 1i64 || stop_flag.load(AtomicOrdering::Relaxed) {
+            wake_all_workers(sleeping_mask, worker_wakes, active_workers);
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    // `has_token == false`: try to claim a new subtree/batch from the lock-free `WorkQueue`.
+    match rx.try_recv() {
+      Result<WorkItem, TryRecvError>::Ok(it) => {
+        let _ = queued_slots.fetch_sub(1i64, AtomicOrdering::Relaxed);
+        has_token = true;
+        local_stack.push(it);
+        continue;
+      }
+      Result<WorkItem, TryRecvError>::Err(_e) => {}
+    }
+
+    // Dekker SeqCst sleep handshake on our private cache-line-padded wake word.
+    let ep = my_wake.load(AtomicOrdering::SeqCst);
+    let _ = sleeping_mask.fetch_or(my_bit, AtomicOrdering::SeqCst);
+    if in_flight.load(AtomicOrdering::SeqCst) == 0i64 || stop_flag.load(AtomicOrdering::Relaxed) {
+      let _ = sleeping_mask.fetch_and(!my_bit, AtomicOrdering::SeqCst);
+      break;
+    }
+    match rx.try_recv() {
+      Result<WorkItem, TryRecvError>::Ok(it) => {
+        let _ = sleeping_mask.fetch_and(!my_bit, AtomicOrdering::SeqCst);
+        let _ = queued_slots.fetch_sub(1i64, AtomicOrdering::Relaxed);
+        has_token = true;
+        local_stack.push(it);
+        continue;
+      }
+      Result<WorkItem, TryRecvError>::Err(_e) => {}
+    }
+    wait_while(my_wake, ep);
+    let _ = sleeping_mask.fetch_and(!my_bit, AtomicOrdering::SeqCst);
+  }
+
+  if !out_buf.is_empty() {
+    let osl = out_buf.as_slice_all();
+    let _ = stdout.write_slice(&osl);
+  }
+}
+
+/// Top-level entry: search all paths in `cfg` (files and/or lock-free parallel directory trees).
+pub fn run_search(
+  cfg : &Config,
+  re : &CompiledRegex,
+  files : &Files,
+  stdout : &Stdout,
+  stderr : &Stderr
+) -> WalkResult {
+  let stop_flag = AtomicBool::new(false);
+  let matched_any = AtomicBool::new(false);
+  let mut had_error = false;
+  let collect_sorted = cfg.sort_mode != SORT_NONE;
+
+  let mut init_dirs = Vec<DirTask>::new();
+  let mut single_files = Vec<Vec<u8>>::new();
+
+  for pi in 0..cfg.paths.len() {
+    let raw_p = cfg.paths.get_ref(pi);
+    let p_sl = raw_p.as_slice_all();
+    match file_kind_slice(files, &p_sl, true) {
+      Result<u8, FileError>::Ok(kind) => {
+        if kind == DIR_KIND_FOLDER {
+          let mut disp = Vec<u8>::new();
+          if !cfg.implicit_cwd {
+            let mut end = p_sl.len();
+            while end > 1 && p_sl[end - 1] == BYTE_SLASH {
+              end = end - 1;
+            }
+            let trimmed = p_sl.slice(0, end);
+            disp.extend_from_slice(&trimmed);
+          }
+          let (init_rel, init_ignore) = if cfg.implicit_cwd {
+            (Vec<u8>::new(), Arc<IgnoreRules>::new(IgnoreRules::new()))
+          } else {
+            load_parent_ignores_for_root(files, &p_sl, cfg)
+          };
+          init_dirs.push(DirTask {
+            display_path : disp,
+            rel_path : init_rel,
+            depth : 0,
+            ignore : init_ignore,
+          });
+        } else {
+          single_files.push(clone_slice(&p_sl));
+        }
+      }
+      Result<u8, FileError>::Err(_e) => {
+        had_error = true;
+        let mut msg = String::from_literal("vxgrep: ").to_bytes();
+        msg.extend_from_slice(&p_sl);
+        let tail = String::from_literal(": No such file or directory\n").to_bytes();
+        let tsl = tail.as_slice_all();
+        msg.extend_from_slice(&tsl);
+        let msl = msg.as_slice_all();
+        let _ = stderr.write_slice(&msl);
+      }
+    }
+  }
+
+  let sorted_results = Mutex<Vec<SortedOutput>>::new(Vec<SortedOutput>::new());
+
+  // 1. Explicitly named regular files (uses parallel `pread` when searching a single large file).
+  if !single_files.is_empty() {
+    let allow_parallel = single_files.len() == 1 && !collect_sorted;
+    let mut cache = RegexCache::new(re);
+    let mut file_buf = Vec<u8>::with_capacity(65536);
+    let mut out_buf = Vec<u8>::with_capacity(16384);
+    for fi in 0..single_files.len() {
+      if stop_flag.load(AtomicOrdering::Relaxed) {
+        break;
+      }
+      let psl = single_files.get_ref(fi).as_slice_all();
+      if cfg.mode == MODE_FILES_ONLY {
+        matched_any.store(true, AtomicOrdering::Release);
+        out_buf.extend_from_slice(&psl);
+        out_buf.push(BYTE_NL);
+        continue;
+      }
+      match File::open_slice(files, &psl, OpenMode::Read) {
+        Result<File, FileError>::Ok(f_ok) => {
+          let mut f = f_ok;
+          let before = out_buf.len();
+          let res = search_open_file(
+            &mut f, &psl, cfg, re, &mut cache, &mut file_buf, &mut out_buf, stdout, allow_parallel, &stop_flag
+          );
+          if res.matched_lines > 0i64 || (cfg.mode == MODE_FILES_WITHOUT_MATCH && !res.had_binary && res.matched_lines == 0i64) {
+            matched_any.store(true, AtomicOrdering::Release);
+          }
+          if collect_sorted && out_buf.len() > before {
+            let piece = clone_range(&out_buf, before, out_buf.len());
+            out_buf.truncate(before);
+            let mut sr = sorted_results.lock();
+            sr.get().push(SortedOutput {
+              path : clone_slice(&psl), output : piece
+            });
+          }
+        }
+        Result<File, FileError>::Err(_e) => {
+          had_error = true;
+        }
+      }
+    }
+    if !out_buf.is_empty() {
+      let osl = out_buf.as_slice_all();
+      let _ = stdout.write_slice(&osl);
+    }
+  }
+
+  // 2. Lock-free demand-driven work-stealing directory & file-batch walker!
+  if !init_dirs.is_empty() && !stop_flag.load(AtomicOrdering::Relaxed) {
+    let mut workers = if cfg.threads < 1 {
+      1
+    } else {
+      cfg.threads
+    };
+    if workers > MAX_WORKERS {
+      workers = MAX_WORKERS;
+    }
+
+    if workers == 1 {
+      let mut local_stack = Vec<WorkItem>::with_capacity(32);
+      for dt in init_dirs.into_iter() {
+        local_stack.push(WorkItem::Dir(dt));
+      }
+      let mut dir_buf = Vec<u8>::with_capacity(16384);
+      let mut file_buf = Vec<u8>::with_capacity(65536);
+      let mut out_buf = Vec<u8>::with_capacity(8192);
+      let mut cache = RegexCache::new(re);
+      loop {
+        if stop_flag.load(AtomicOrdering::Relaxed) {
+          break;
+        }
+        match local_stack.pop() {
+          Option<WorkItem>::Some(item) => {
+            match item {
+              WorkItem::Dir(dt) => {
+                process_dir_task_serial(
+                  dt, files, cfg, re, &mut cache, &mut dir_buf, &mut file_buf, &mut out_buf,
+                  &mut local_stack, &sorted_results,
+                  &matched_any, &stop_flag, stdout, collect_sorted
+                );
+              }
+              WorkItem::Files(fb) => {
+                process_file_batch(
+                  fb, files, cfg, re, &mut cache, &mut file_buf, &mut out_buf,
+                  &sorted_results, &matched_any, &stop_flag, stdout, collect_sorted
+                );
+              }
+            }
+          }
+          Option<WorkItem>::None => {
+            break;
+          }
+        }
+      }
+      if !out_buf.is_empty() {
+        let osl = out_buf.as_slice_all();
+        let _ = stdout.write_slice(&osl);
+      }
+    } else {
+      // Fast 1-level root pre-expansion (< 0.1ms) when starting from a single root directory so
+      // workers immediately grab top-level subtrees without serializing level 2 on the main thread.
+      let mut seed_dirs = init_dirs;
+      let mut seed_files = Vec<WorkItem>::new();
+      let mut seed_dir_buf = Vec<u8>::with_capacity(16384);
+      let mut seed_tmp_buf = Vec<u8>::with_capacity(8192);
+      if seed_dirs.len() == 1 {
+        let cur_level = seed_dirs;
+        seed_dirs = Vec<DirTask>::with_capacity(32);
+        for dt in cur_level.into_iter() {
+          expand_one_dir_for_seed(dt, files, cfg, &mut seed_dir_buf, &mut seed_tmp_buf, &mut seed_dirs, &mut seed_files);
+        }
+      }
+
+      let total_seed_dirs = seed_dirs.len();
+      let total_seed_items = total_seed_dirs + seed_files.len();
+      if total_seed_items == 0 {
+        // Root directory was completely empty (or everything ignored): 0 threads spawned!
+      } else if total_seed_dirs == 0 && seed_files.len() == 1 {
+        // Tiny flat directory (< 64 files, 0 subdirs): run inline on main thread, 0 threads spawned!
+        let mut file_buf = Vec<u8>::with_capacity(65536);
+        let mut out_buf = Vec<u8>::with_capacity(8192);
+        let mut cache = RegexCache::new(re);
+        for item in seed_files.into_iter() {
+          match item {
+            WorkItem::Files(fb) => {
+              process_file_batch(
+                fb, files, cfg, re, &mut cache, &mut file_buf, &mut out_buf,
+                &sorted_results, &matched_any, &stop_flag, stdout, collect_sorted
+              );
+            }
+            WorkItem::Dir(_d) => {}
+          }
+        }
+        if !out_buf.is_empty() {
+          let osl = out_buf.as_slice_all();
+          let _ = stdout.write_slice(&osl);
+        }
+      } else {
+        let mut active_workers = workers;
+        if total_seed_dirs == 0 && total_seed_items < active_workers {
+          active_workers = total_seed_items;
+        }
+        if active_workers < 1 {
+          active_workers = 1;
+        }
+
+        let (tx_root, rx_root) = work_queue<WorkItem>(WORK_QUEUE_CAP);
+        let in_flight = AtomicI64::new(0i64);
+        let queued_slots = AtomicI64::new(0i64);
+        let sleeping_mask = AtomicI64::new(0i64);
+        let mut worker_wakes = Vec<AtomicI64>::with_capacity(active_workers * WAKE_STRIDE);
+        for _wi in 0..(active_workers * WAKE_STRIDE) {
+          worker_wakes.push(AtomicI64::new(0i64));
+        }
+
+        let mut main_overflow = Vec<WorkItem>::new();
+        for dt in seed_dirs.into_iter() {
+          let _ = try_publish_shared(WorkItem::Dir(dt), &tx_root, &queued_slots, &in_flight, &mut main_overflow);
+        }
+        for fi_item in seed_files.into_iter() {
+          let _ = try_publish_shared(fi_item, &tx_root, &queued_slots, &in_flight, &mut main_overflow);
+        }
+        let main_has_token = !main_overflow.is_empty();
+        if main_has_token {
+          let _ = in_flight.fetch_add(1i64, AtomicOrdering::SeqCst);
+        }
+
+        if active_workers == 1 {
+          run_worker_loop(
+            0, 1, files, cfg, re, &tx_root, &rx_root, &queued_slots, &sorted_results,
+            &sleeping_mask, &worker_wakes, &in_flight, &matched_any, &stop_flag,
+            stdout, collect_sorted, main_overflow, main_has_token
+          );
+        } else {
+          tasks {
+            for w in 1..active_workers {
+              let wid = w;
+              let tx = tx_root.clone();
+              let rx = rx_root.clone();
+              spawn {
+                run_worker_loop(
+                  wid, active_workers, files, cfg, re, &tx, &rx, &queued_slots, &sorted_results,
+                  &sleeping_mask, &worker_wakes, &in_flight, &matched_any, &stop_flag,
+                  stdout, collect_sorted, Vec<WorkItem>::with_capacity(16), false
+                );
+              };
+            }
+            run_worker_loop(
+              0, active_workers, files, cfg, re, &tx_root, &rx_root, &queued_slots, &sorted_results,
+              &sleeping_mask, &worker_wakes, &in_flight, &matched_any, &stop_flag,
+              stdout, collect_sorted, main_overflow, main_has_token
+            );
+          };
+        }
+      }
+    }
+  }
+
+  if collect_sorted {
+    let items = sorted_results.into_inner();
+    flush_sorted_outputs(&items, cfg.sort_mode == SORT_PATH_DESC, stdout);
+  }
+
+  return WalkResult {
+    matched : matched_any.load(AtomicOrdering::Acquire),
+    had_error : had_error,
+  };
+}

@@ -1,0 +1,602 @@
+//===- cli.vx - Ripgrep-compatible command-line parser -------------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+import core::option;
+import core::result;
+import core::slice;
+import std::fs;
+import std::io;
+import std::string;
+import std::sync::jobs;
+import std::vec;
+import vx_grep::bytes;
+import vx_grep::glob;
+
+const SORT_NONE : i32 = 0;
+const SORT_PATH_ASC : i32 = 1;
+const SORT_PATH_DESC : i32 = 2;
+
+const CASE_SENSITIVE : i32 = 0;
+const CASE_IGNORE : i32 = 1;
+const CASE_SMART : i32 = 2;
+
+const MODE_NORMAL : i32 = 0;
+const MODE_COUNT : i32 = 1;
+const MODE_COUNT_MATCHES : i32 = 2;
+const MODE_FILES_WITH_MATCHES : i32 = 3;
+const MODE_FILES_WITHOUT_MATCH : i32 = 4;
+const MODE_FILES_ONLY : i32 = 5;
+const MODE_QUIET : i32 = 6;
+
+const COLOR_NEVER : i32 = 0;
+const COLOR_AUTO : i32 = 1;
+const COLOR_ALWAYS : i32 = 2;
+
+struct Config {
+  patterns : Vec<Vec<u8>>,
+  paths : Vec<Vec<u8>>,
+  // True when no path argument was passed (search cwd and strip `./`, or read piped stdin).
+  implicit_cwd : bool,
+  read_stdin : bool,
+  fixed_strings : bool,
+  case_mode : i32,
+  icase : bool,
+  word_regexp : bool,
+  line_regexp : bool,
+  invert_match : bool,
+  only_matching : bool,
+  mode : i32,
+  line_number : bool,
+  byte_offset : bool,
+  column : bool,
+  with_filename : bool,
+  heading : bool,
+  color_enabled : bool,
+  max_count : i64, // 0 = unlimited
+  before_context : i32,
+  after_context : i32,
+  threads : i32,
+  hidden : bool,
+  no_ignore : bool,
+  no_ignore_vcs : bool,
+  no_ignore_dot : bool,
+  no_ignore_parent : bool,
+  search_binary : bool,
+  follow_symlinks : bool,
+  max_depth : i32, // -1 = unlimited
+  sort_mode : i32,
+  cli_globs : IgnoreRules,
+  type_includes : IgnoreRules,
+  type_excludes : IgnoreRules,
+  // Control flags for --help / --version
+  show_help : bool,
+  show_version : bool,
+}
+
+fn flag_starts_with(arg : &Slice<u8>, prefix : String) -> bool {
+  let pb = prefix.to_bytes();
+  let psl = pb.as_slice_all();
+  return arg.starts_with(&psl);
+}
+
+fn parse_i32_arg(val : &Slice<u8>, name : String) -> Result<i32, String> {
+  match parse_nonneg_i64(val) {
+    Option<i64>::Some(v) => {
+      if v > 2147483647i64 {
+        return Result<i32, String>::Err(name);
+      }
+      return Result<i32, String>::Ok(v as i32);
+    }
+    Option<i64>::None => {
+      return Result<i32, String>::Err(name);
+    }
+  }
+}
+
+fn read_patterns_from_file(files : &Files, path : &Slice<u8>, out : &mut Vec<Vec<u8>>) -> Result<void, String> {
+  let mut f = match File::open_slice(files, path, OpenMode::Read) {
+    Result<File, FileError>::Ok(file) => {
+      file
+    }
+    Result<File, FileError>::Err(_e) => {
+      return Result<void, String>::Err(String::from_literal("could not open pattern file"));
+    }
+  };
+  let mut buf = Vec<u8>::new();
+  match f.read_to_end(&mut buf) {
+    Result<i64, FileError>::Ok(_n) => {}
+    Result<i64, FileError>::Err(_e) => {
+      return Result<void, String>::Err(String::from_literal("could not read pattern file"));
+    }
+  }
+  let sl = buf.as_slice_all();
+  let n = sl.len();
+  let mut pos = 0;
+  while pos < n {
+    let nl = find_byte_from(&sl, BYTE_NL, pos);
+    let mut end = if nl < 0 {
+      n
+    } else {
+      nl
+    };
+    if end > pos && sl[end - 1] == BYTE_CR {
+      end = end - 1;
+    }
+    let line = sl.slice(pos, end);
+    out.push(clone_slice(&line));
+    if nl < 0 {
+      break;
+    }
+    pos = nl + 1;
+  }
+  return Result<void, String>::Ok();
+}
+
+/// Parse CLI arguments following ripgrep 16 conventions.
+pub fn parse_cli(
+  args : &Vec<String>,
+  files : &Files,
+  stdin_is_tty : bool,
+  stdout_is_tty : bool
+) -> Result<Config, String> {
+  let mut cfg = Config {
+    patterns : Vec<Vec<u8>>::new(),
+    paths : Vec<Vec<u8>>::new(),
+    implicit_cwd : false,
+    read_stdin : false,
+    fixed_strings : false,
+    case_mode : CASE_SENSITIVE,
+    icase : false,
+    word_regexp : false,
+    line_regexp : false,
+    invert_match : false,
+    only_matching : false,
+    mode : MODE_NORMAL,
+    line_number : stdout_is_tty,
+    byte_offset : false,
+    column : false,
+    with_filename : false,
+    heading : stdout_is_tty,
+    color_enabled : stdout_is_tty,
+    max_count : 0i64,
+    before_context : 0,
+    after_context : 0,
+    threads : 0,
+    hidden : false,
+    no_ignore : false,
+    no_ignore_vcs : false,
+    no_ignore_dot : false,
+    no_ignore_parent : false,
+    search_binary : false,
+    follow_symlinks : false,
+    max_depth : -1,
+    sort_mode : SORT_NONE,
+    cli_globs : IgnoreRules::new(),
+    type_includes : IgnoreRules::new(),
+    type_excludes : IgnoreRules::new(),
+    show_help : false,
+    show_version : false,
+  };
+
+  let mut line_number_explicit = false;
+  let mut filename_explicit = false;
+  let mut color_mode = COLOR_AUTO;
+  let mut heading_explicit = false;
+  let mut explicit_pattern = false;
+  let mut end_of_flags = false;
+  let mut positionals = Vec<Vec<u8>>::new();
+  let mut unrestricted = 0;
+
+  let argc = args.len();
+  let mut i = 1;
+  while i < argc {
+    let raw = args.get_ref(i).to_bytes();
+    let sl = raw.as_slice_all();
+    let n = sl.len();
+
+    if end_of_flags || n <= 1 || sl[0] != BYTE_DASH {
+      positionals.push(clone_slice(&sl));
+      i = i + 1;
+      continue;
+    }
+
+    // `--` end-of-options marker
+    if n == 2 && sl[1] == BYTE_DASH {
+      end_of_flags = true;
+      i = i + 1;
+      continue;
+    }
+
+    // Long options `--...`
+    if n >= 2 && sl[1] == BYTE_DASH {
+      // Split `--name=value` if present.
+      let eq_pos = find_byte_from(&sl, BYTE_EQ, 2);
+      let name = if eq_pos >= 0 {
+        sl.slice(0, eq_pos)
+      } else {
+        sl.slice(0, n)
+      };
+      let has_eq = eq_pos >= 0;
+      let eq_val = if eq_pos >= 0 {
+        sl.slice(eq_pos + 1, n)
+      } else {
+        sl.slice(n, n)
+      };
+
+      if slice_eq_lit(&name, String::from_literal("--help")) {
+        cfg.show_help = true;
+        return Result<Config, String>::Ok(cfg);
+      } else if slice_eq_lit(&name, String::from_literal("--version")) {
+        cfg.show_version = true;
+        return Result<Config, String>::Ok(cfg);
+      } else if slice_eq_lit(&name, String::from_literal("--fixed-strings")) {
+        cfg.fixed_strings = true;
+      } else if slice_eq_lit(&name, String::from_literal("--ignore-case")) {
+        cfg.case_mode = CASE_IGNORE;
+      } else if slice_eq_lit(&name, String::from_literal("--case-sensitive")) {
+        cfg.case_mode = CASE_SENSITIVE;
+      } else if slice_eq_lit(&name, String::from_literal("--smart-case")) {
+        cfg.case_mode = CASE_SMART;
+      } else if slice_eq_lit(&name, String::from_literal("--word-regexp")) {
+        cfg.word_regexp = true;
+      } else if slice_eq_lit(&name, String::from_literal("--line-regexp")) {
+        cfg.line_regexp = true;
+      } else if slice_eq_lit(&name, String::from_literal("--invert-match")) {
+        cfg.invert_match = true;
+      } else if slice_eq_lit(&name, String::from_literal("--only-matching")) {
+        cfg.only_matching = true;
+      } else if slice_eq_lit(&name, String::from_literal("--line-number")) {
+        cfg.line_number = true;
+        line_number_explicit = true;
+      } else if slice_eq_lit(&name, String::from_literal("--no-line-number")) {
+        cfg.line_number = false;
+        line_number_explicit = true;
+      } else if slice_eq_lit(&name, String::from_literal("--byte-offset")) {
+        cfg.byte_offset = true;
+      } else if slice_eq_lit(&name, String::from_literal("--column")) {
+        cfg.column = true;
+        if !line_number_explicit {
+          cfg.line_number = true;
+        }
+      } else if slice_eq_lit(&name, String::from_literal("--with-filename")) {
+        cfg.with_filename = true;
+        filename_explicit = true;
+      } else if slice_eq_lit(&name, String::from_literal("--no-filename")) {
+        cfg.with_filename = false;
+        filename_explicit = true;
+      } else if slice_eq_lit(&name, String::from_literal("--heading")) {
+        cfg.heading = true;
+        heading_explicit = true;
+      } else if slice_eq_lit(&name, String::from_literal("--no-heading")) {
+        cfg.heading = false;
+        heading_explicit = true;
+      } else if slice_eq_lit(&name, String::from_literal("--count")) {
+        cfg.mode = MODE_COUNT;
+      } else if slice_eq_lit(&name, String::from_literal("--count-matches")) {
+        cfg.mode = MODE_COUNT_MATCHES;
+      } else if slice_eq_lit(&name, String::from_literal("--files-with-matches")) {
+        cfg.mode = MODE_FILES_WITH_MATCHES;
+      } else if slice_eq_lit(&name, String::from_literal("--files-without-match")) {
+        cfg.mode = MODE_FILES_WITHOUT_MATCH;
+      } else if slice_eq_lit(&name, String::from_literal("--files")) {
+        cfg.mode = MODE_FILES_ONLY;
+        explicit_pattern = true;
+      } else if slice_eq_lit(&name, String::from_literal("--quiet")) {
+        cfg.mode = MODE_QUIET;
+      } else if slice_eq_lit(&name, String::from_literal("--hidden")) {
+        cfg.hidden = true;
+      } else if slice_eq_lit(&name, String::from_literal("--no-hidden")) {
+        cfg.hidden = false;
+      } else if slice_eq_lit(&name, String::from_literal("--no-ignore")) {
+        cfg.no_ignore = true;
+      } else if slice_eq_lit(&name, String::from_literal("--no-ignore-vcs")) {
+        cfg.no_ignore_vcs = true;
+      } else if slice_eq_lit(&name, String::from_literal("--no-ignore-dot")) {
+        cfg.no_ignore_dot = true;
+      } else if slice_eq_lit(&name, String::from_literal("--no-ignore-parent")) {
+        cfg.no_ignore_parent = true;
+      } else if slice_eq_lit(&name, String::from_literal("--text")) {
+        cfg.search_binary = true;
+      } else if slice_eq_lit(&name, String::from_literal("--follow")) {
+        cfg.follow_symlinks = true;
+      } else if slice_eq_lit(&name, String::from_literal("--no-follow")) {
+        cfg.follow_symlinks = false;
+      } else if slice_eq_lit(&name, String::from_literal("--pcre2")) || slice_eq_lit(&name, String::from_literal("--mmap")) || slice_eq_lit(&name, String::from_literal("--no-mmap")) || slice_eq_lit(&name, String::from_literal("--no-config")) {
+        // Accepted for CLI compatibility.
+      } else if slice_eq_lit(&name, String::from_literal("--regexp")) || slice_eq_lit(&name, String::from_literal("--file")) || slice_eq_lit(&name, String::from_literal("--max-count")) || slice_eq_lit(&name, String::from_literal("--after-context")) || slice_eq_lit(&name, String::from_literal("--before-context")) || slice_eq_lit(&name, String::from_literal("--context")) || slice_eq_lit(&name, String::from_literal("--threads")) || slice_eq_lit(&name, String::from_literal("--max-depth")) || slice_eq_lit(&name, String::from_literal("--glob")) || slice_eq_lit(&name, String::from_literal("--iglob")) || slice_eq_lit(&name, String::from_literal("--type")) || slice_eq_lit(&name, String::from_literal("--type-not")) || slice_eq_lit(&name, String::from_literal("--sort")) || slice_eq_lit(&name, String::from_literal("--sortr")) || slice_eq_lit(&name, String::from_literal("--color"))
+      {
+        let mut val_vec = Vec<u8>::new();
+        if has_eq {
+          val_vec.extend_from_slice(&eq_val);
+        } else {
+          i = i + 1;
+          if i >= argc {
+            return Result<Config, String>::Err(String::from_literal("option requires a value"));
+          }
+          val_vec = args.get_ref(i).to_bytes();
+        }
+        let vsl = val_vec.as_slice_all();
+        if slice_eq_lit(&name, String::from_literal("--regexp")) {
+          cfg.patterns.push(clone_slice(&vsl));
+          explicit_pattern = true;
+        } else if slice_eq_lit(&name, String::from_literal("--file")) {
+          read_patterns_from_file(files, &vsl, &mut cfg.patterns)?;
+          explicit_pattern = true;
+        } else if slice_eq_lit(&name, String::from_literal("--max-count")) {
+          cfg.max_count = parse_i32_arg(&vsl, String::from_literal("invalid --max-count"))? as i64;
+        } else if slice_eq_lit(&name, String::from_literal("--after-context")) {
+          cfg.after_context = parse_i32_arg(&vsl, String::from_literal("invalid --after-context"))?;
+        } else if slice_eq_lit(&name, String::from_literal("--before-context")) {
+          cfg.before_context = parse_i32_arg(&vsl, String::from_literal("invalid --before-context"))?;
+        } else if slice_eq_lit(&name, String::from_literal("--context")) {
+          let c = parse_i32_arg(&vsl, String::from_literal("invalid --context"))?;
+          cfg.before_context = c;
+          cfg.after_context = c;
+        } else if slice_eq_lit(&name, String::from_literal("--threads")) {
+          cfg.threads = parse_i32_arg(&vsl, String::from_literal("invalid --threads"))?;
+        } else if slice_eq_lit(&name, String::from_literal("--max-depth")) {
+          cfg.max_depth = parse_i32_arg(&vsl, String::from_literal("invalid --max-depth"))?;
+        } else if slice_eq_lit(&name, String::from_literal("--glob")) {
+          cfg.cli_globs.add_pattern(&vsl, 0, false, true);
+        } else if slice_eq_lit(&name, String::from_literal("--iglob")) {
+          cfg.cli_globs.add_pattern(&vsl, 0, true, true);
+        } else if slice_eq_lit(&name, String::from_literal("--type")) {
+          if !add_builtin_type_globs(&mut cfg.type_includes, &vsl, false) {
+            return Result<Config, String>::Err(String::from_literal("unrecognized file type"));
+          }
+        } else if slice_eq_lit(&name, String::from_literal("--type-not")) {
+          if !add_builtin_type_globs(&mut cfg.type_excludes, &vsl, false) {
+            return Result<Config, String>::Err(String::from_literal("unrecognized file type"));
+          }
+        } else if slice_eq_lit(&name, String::from_literal("--sort")) {
+          if slice_eq_lit(&vsl, String::from_literal("path")) {
+            cfg.sort_mode = SORT_PATH_ASC;
+          } else if slice_eq_lit(&vsl, String::from_literal("none")) {
+            cfg.sort_mode = SORT_NONE;
+          } else {
+            return Result<Config, String>::Err(String::from_literal("unsupported --sort value"));
+          }
+        } else if slice_eq_lit(&name, String::from_literal("--sortr")) {
+          if slice_eq_lit(&vsl, String::from_literal("path")) {
+            cfg.sort_mode = SORT_PATH_DESC;
+          } else if slice_eq_lit(&vsl, String::from_literal("none")) {
+            cfg.sort_mode = SORT_NONE;
+          } else {
+            return Result<Config, String>::Err(String::from_literal("unsupported --sortr value"));
+          }
+        } else if slice_eq_lit(&name, String::from_literal("--color")) {
+          if slice_eq_lit(&vsl, String::from_literal("never")) {
+            color_mode = COLOR_NEVER;
+          } else if slice_eq_lit(&vsl, String::from_literal("always")) || slice_eq_lit(&vsl, String::from_literal("ansi")) {
+            color_mode = COLOR_ALWAYS;
+          } else {
+            color_mode = COLOR_AUTO;
+          }
+        }
+      } else {
+        return Result<Config, String>::Err(String::from_literal("unrecognized option"));
+      }
+      i = i + 1;
+      continue;
+    }
+
+    // Short options `-abc` or `-j8` or `-e pat`
+    let mut k = 1;
+    while k < n {
+      let f = sl[k];
+      if f == 104u8 { // -h
+        cfg.show_help = true;
+        return Result<Config, String>::Ok(cfg);
+      } else if f == 86u8 { // -V
+        cfg.show_version = true;
+        return Result<Config, String>::Ok(cfg);
+      } else if f == 70u8 { // -F
+        cfg.fixed_strings = true;
+      } else if f == 105u8 { // -i
+        cfg.case_mode = CASE_IGNORE;
+      } else if f == 115u8 { // -s
+        cfg.case_mode = CASE_SENSITIVE;
+      } else if f == 83u8 { // -S
+        cfg.case_mode = CASE_SMART;
+      } else if f == 119u8 { // -w
+        cfg.word_regexp = true;
+      } else if f == 120u8 { // -x
+        cfg.line_regexp = true;
+      } else if f == 118u8 { // -v
+        cfg.invert_match = true;
+      } else if f == 111u8 { // -o
+        cfg.only_matching = true;
+      } else if f == 110u8 { // -n
+        cfg.line_number = true;
+        line_number_explicit = true;
+      } else if f == 78u8 { // -N
+        cfg.line_number = false;
+        line_number_explicit = true;
+      } else if f == 98u8 { // -b
+        cfg.byte_offset = true;
+      } else if f == 72u8 { // -H
+        cfg.with_filename = true;
+        filename_explicit = true;
+      } else if f == 73u8 { // -I
+        cfg.with_filename = false;
+        filename_explicit = true;
+      } else if f == 99u8 { // -c
+        cfg.mode = MODE_COUNT;
+      } else if f == 108u8 { // -l
+        cfg.mode = MODE_FILES_WITH_MATCHES;
+      } else if f == 113u8 { // -q
+        cfg.mode = MODE_QUIET;
+      } else if f == 46u8 { // -.
+        cfg.hidden = true;
+      } else if f == 117u8 { // -u
+        unrestricted = unrestricted + 1;
+      } else if f == 97u8 { // -a
+        cfg.search_binary = true;
+      } else if f == 76u8 { // -L
+        cfg.follow_symlinks = true;
+      } else if f == 80u8 { // -P
+        // Accepted for compatibility.
+      } else if f == 101u8 || f == 102u8 || f == 109u8 || f == 65u8 || f == 66u8 || f == 67u8 || f == 106u8 || f == 100u8 || f == 103u8 || f == 116u8 || f == 84u8
+      {
+        // Short option taking a value: either remainder of this arg (`-j8`) or next arg (`-j 8`).
+        let mut val_vec = Vec<u8>::new();
+        if k + 1 < n {
+          let rem = sl.slice(k + 1, n);
+          val_vec.extend_from_slice(&rem);
+        } else {
+          i = i + 1;
+          if i >= argc {
+            return Result<Config, String>::Err(String::from_literal("short option requires a value"));
+          }
+          val_vec = args.get_ref(i).to_bytes();
+        }
+        let vsl = val_vec.as_slice_all();
+        if f == 101u8 { // -e
+          cfg.patterns.push(clone_slice(&vsl));
+          explicit_pattern = true;
+        } else if f == 102u8 { // -f
+          read_patterns_from_file(files, &vsl, &mut cfg.patterns)?;
+          explicit_pattern = true;
+        } else if f == 109u8 { // -m
+          cfg.max_count = parse_i32_arg(&vsl, String::from_literal("invalid -m"))? as i64;
+        } else if f == 65u8 { // -A
+          cfg.after_context = parse_i32_arg(&vsl, String::from_literal("invalid -A"))?;
+        } else if f == 66u8 { // -B
+          cfg.before_context = parse_i32_arg(&vsl, String::from_literal("invalid -B"))?;
+        } else if f == 67u8 { // -C
+          let c = parse_i32_arg(&vsl, String::from_literal("invalid -C"))?;
+          cfg.before_context = c;
+          cfg.after_context = c;
+        } else if f == 106u8 { // -j
+          cfg.threads = parse_i32_arg(&vsl, String::from_literal("invalid -j"))?;
+        } else if f == 100u8 { // -d
+          cfg.max_depth = parse_i32_arg(&vsl, String::from_literal("invalid -d"))?;
+        } else if f == 103u8 { // -g
+          cfg.cli_globs.add_pattern(&vsl, 0, false, true);
+        } else if f == 116u8 { // -t
+          if !add_builtin_type_globs(&mut cfg.type_includes, &vsl, false) {
+            return Result<Config, String>::Err(String::from_literal("unrecognized file type"));
+          }
+        } else if f == 84u8 { // -T
+          if !add_builtin_type_globs(&mut cfg.type_excludes, &vsl, false) {
+            return Result<Config, String>::Err(String::from_literal("unrecognized file type"));
+          }
+        }
+        break;
+      } else {
+        return Result<Config, String>::Err(String::from_literal("unrecognized short flag"));
+      }
+      k = k + 1;
+    }
+    i = i + 1;
+  }
+
+  // Apply `-u` / `-uu` / `-uuu`.
+  if unrestricted >= 1 {
+    cfg.no_ignore = true;
+  }
+  if unrestricted >= 2 {
+    cfg.hidden = true;
+  }
+  if unrestricted >= 3 {
+    cfg.search_binary = true;
+  }
+
+  // Split positionals into pattern + paths.
+  let mut p_idx = 0;
+  if !explicit_pattern {
+    if positionals.is_empty() {
+      return Result<Config, String>::Err(String::from_literal("missing search pattern"));
+    }
+    cfg.patterns.push(clone_vec_u8(positionals.get_ref(0)));
+    p_idx = 1;
+  }
+  while p_idx < positionals.len() {
+    cfg.paths.push(clone_vec_u8(positionals.get_ref(p_idx)));
+    p_idx = p_idx + 1;
+  }
+
+  // Resolve case sensitivity (`-i` / `-S` / `-s`).
+  if cfg.case_mode == CASE_IGNORE {
+    cfg.icase = true;
+  } else if cfg.case_mode == CASE_SMART {
+    let mut any_upper = false;
+    for pi in 0..cfg.patterns.len() {
+      let psl = cfg.patterns.get_ref(pi).as_slice_all();
+      if has_ascii_uppercase(&psl) {
+        any_upper = true;
+      }
+    }
+    cfg.icase = !any_upper;
+  } else {
+    cfg.icase = false;
+  }
+
+  // Resolve default paths & stdin.
+  if cfg.paths.is_empty() {
+    if !stdin_is_tty && cfg.mode != MODE_FILES_ONLY {
+      cfg.read_stdin = true;
+    } else {
+      cfg.implicit_cwd = true;
+      let mut dot = Vec<u8>::new();
+      dot.push(BYTE_DOT);
+      cfg.paths.push(dot);
+    }
+  } else if cfg.paths.len() == 1 {
+    let p0 = cfg.paths.get_ref(0);
+    if p0.len() == 1 && p0.get(0) == BYTE_DASH {
+      cfg.read_stdin = true;
+    }
+  }
+
+  // Resolve filename printing default matching ripgrep:
+  // Multiple paths or searching a directory -> show filename; single file or stdin -> hide filename.
+  if !filename_explicit {
+    if cfg.read_stdin {
+      cfg.with_filename = false;
+    } else if cfg.paths.len() > 1 || cfg.implicit_cwd {
+      cfg.with_filename = true;
+    } else {
+      let p0_sl = cfg.paths.get_ref(0).as_slice_all();
+      match file_kind_slice(files, &p0_sl, true) {
+        Result<u8, FileError>::Ok(kind) => {
+          cfg.with_filename = kind == DIR_KIND_FOLDER;
+        }
+        Result<u8, FileError>::Err(_e) => {
+          cfg.with_filename = false;
+        }
+      }
+    }
+  }
+
+  // Color & heading resolution.
+  if color_mode == COLOR_NEVER {
+    cfg.color_enabled = false;
+  } else if color_mode == COLOR_ALWAYS {
+    cfg.color_enabled = true;
+  } else {
+    cfg.color_enabled = stdout_is_tty;
+  }
+  if !heading_explicit {
+    cfg.heading = stdout_is_tty && cfg.with_filename;
+  }
+
+  // Default threads = available_parallelism() (capped to match ripgrep's sensible thread count).
+  if cfg.threads <= 0 {
+    let cpus = available_parallelism() as i32;
+    cfg.threads = if cpus < 1 {
+      1
+    } else if cpus > 12 {
+      12
+    } else {
+      cpus
+    };
+  }
+
+  return Result<Config, String>::Ok(cfg);
+}

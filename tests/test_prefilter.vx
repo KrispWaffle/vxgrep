@@ -1,0 +1,55 @@
+//===- test_prefilter.vx - Unit tests for vx_grep prefilters -------*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+import core::slice;
+import std::string;
+import std::vec;
+import vx_grep::bytes;
+import vx_grep::prefilter;
+
+fn main() -> i32 {
+  let hay_s = String::from_literal("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_HelloWorld_xyz_foo_BAR_baz_12345\nline2\n");
+  let hay_v = hay_s.to_bytes();
+  let hay = hay_v.as_slice_all();
+
+  // Exact literal
+  let lit1 = String::from_literal("HelloWorld").to_bytes();
+  let lit1_s = lit1.as_slice_all();
+  let pf1 = Prefilter::from_single_literal(&lit1_s, false, true, false);
+  let h1 = pf1.find(&hay, 0);
+  assert(h1.start == 65 && h1.end == 75, "exact literal mismatch");
+
+  // Case-insensitive literal
+  let lit2 = String::from_literal("helloworld").to_bytes();
+  let lit2_s = lit2.as_slice_all();
+  let pf2 = Prefilter::from_single_literal(&lit2_s, true, true, false);
+  let h2 = pf2.find(&hay, 0);
+  assert(h2.start == 65 && h2.end == 75, "icase literal mismatch");
+
+  // 2-byte Teddy multi-literal
+  let mut lits = Vec<Vec<u8>>::new();
+  lits.push(String::from_literal("nope_one").to_bytes());
+  lits.push(String::from_literal("bar").to_bytes());
+  lits.push(String::from_literal("baz").to_bytes());
+  lits.push(String::from_literal("foo").to_bytes());
+  let pf3 = Prefilter::from_literals(&lits, true, true, false);
+  let h3 = pf3.find(&hay, 0);
+  assert(h3.start == 80 && h3.end == 83, "teddy first hit mismatch");
+  let h4 = pf3.find(&hay, h3.end);
+  assert(h4.start == 84 && h4.end == 87, "teddy second hit mismatch");
+  let h5 = pf3.find(&hay, h4.end);
+  assert(h5.start == 88 && h5.end == 91, "teddy third hit mismatch");
+
+  // Newline count and rfind
+  assert(count_newlines(&hay) == 2i64, "newline count mismatch");
+  let rnl = rfind_byte_before(&hay, 10u8, hay.len() - 1);
+  assert(rnl == hay.len() - 7, "rfind_byte_before mismatch");
+
+  println!("test_prefilter OK");
+  return 0;
+}
